@@ -4,6 +4,30 @@ A private, local-first photo organizer powered by GPU-accelerated face recogniti
 
 ---
 
+## Screenshots
+
+### Overview & 3D Photo Globe (Light & Dark)
+
+| Light Theme | Dark Theme |
+| --- | --- |
+| ![PhotoFlow Overview (Light)](docs/screenshots/dashboard-light.png) | ![PhotoFlow Overview (Dark)](docs/screenshots/dashboard-dark.png) |
+
+### Core Workflows
+
+| Gallery & Semantic Search | People & Face Recognition |
+| --- | --- |
+| ![Gallery & Semantic Search](docs/screenshots/gallery.png) | ![People & Face Recognition](docs/screenshots/people.png) |
+
+| Moments & Scenes (SigLIP) | Organize into Folders |
+| --- | --- |
+| ![Moments & Scenes](docs/screenshots/moments.png) | ![Organize into Folders](docs/screenshots/organize.png) |
+
+| Safe Duplicate & Burst Cleanup |
+| --- |
+| ![Safe Duplicate & Burst Cleanup](docs/screenshots/cleanup.png) |
+
+---
+
 ## Features
 
 - **100% local & private** — runs entirely on your machine using local SQLite (`photoflow.db`) and local model weights (no cloud uploads, accounts, or telemetry).

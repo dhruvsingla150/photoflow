@@ -101,8 +101,8 @@ CREATE INDEX IF NOT EXISTS idx_faces_status ON faces(match_status);
 
 CREATE TABLE IF NOT EXISTS people (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
-    name TEXT NOT NULL,
+    library_id INTEGER REFERENCES libraries(id) ON DELETE SET NULL,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
     color TEXT NOT NULL DEFAULT '#E4572E',
     threshold REAL,
     notes TEXT,
@@ -110,8 +110,7 @@ CREATE TABLE IF NOT EXISTS people (
     avatar_face_id INTEGER,
     avatar_ref_id INTEGER,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-    UNIQUE(library_id, name)
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS person_refs (
@@ -293,6 +292,157 @@ def connect() -> sqlite3.Connection:
     return conn
 
 
+def _rewrite_rule_person_id(rule: Any, source_id: int, target_id: int) -> tuple[Any, bool]:
+    if not isinstance(rule, dict):
+        return rule, False
+    changed = False
+    out = dict(rule)
+    if "person_ids" in out and isinstance(out["person_ids"], list):
+        new_ids: list[int] = []
+        seen: set[int] = set()
+        for raw in out["person_ids"]:
+            try:
+                pid = int(raw)
+            except (TypeError, ValueError):
+                continue
+            mapped = target_id if pid == source_id else pid
+            if pid != mapped:
+                changed = True
+            if mapped not in seen:
+                seen.add(mapped)
+                new_ids.append(mapped)
+        if len(new_ids) != len(out["person_ids"]):
+            changed = True
+        out["person_ids"] = new_ids
+    if "children" in out and isinstance(out["children"], list):
+        new_children = []
+        for child in out["children"]:
+            mapped_child, child_changed = _rewrite_rule_person_id(child, source_id, target_id)
+            if child_changed:
+                changed = True
+            new_children.append(mapped_child)
+        out["children"] = new_children
+    return out, changed
+
+
+def _migrate_shared_people(conn: sqlite3.Connection) -> bool:
+    """Migrate legacy per-library `people` table to global shared people profiles."""
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='people'"
+    ).fetchone()
+    ddl = (row[0] if row else "") or ""
+    if "ON DELETE SET NULL" in ddl and "COLLATE NOCASE" in ddl and "ON DELETE CASCADE" not in ddl:
+        return False
+
+    conn.commit()
+    conn.execute("PRAGMA foreign_keys=OFF")
+    try:
+        with conn:
+            rows = [dict(r) for r in conn.execute("SELECT * FROM people ORDER BY id").fetchall()]
+            by_name: dict[str, list[dict]] = {}
+            for person in rows:
+                key = str(person["name"]).strip().lower()
+                by_name.setdefault(key, []).append(person)
+
+            for group in by_name.values():
+                if len(group) <= 1:
+                    continue
+                def _score(p: dict) -> tuple[int, int]:
+                    refs = conn.execute(
+                        "SELECT COUNT(*) FROM person_refs WHERE person_id=?", (p["id"],)
+                    ).fetchone()[0]
+                    faces = conn.execute(
+                        "SELECT COUNT(*) FROM faces WHERE person_id=?", (p["id"],)
+                    ).fetchone()[0]
+                    return (int(refs) + int(faces), -int(p["id"]))
+
+                group_sorted = sorted(group, key=_score, reverse=True)
+                keeper = group_sorted[0]
+                keep_id = int(keeper["id"])
+                for dup in group_sorted[1:]:
+                    dup_id = int(dup["id"])
+                    conn.execute("UPDATE person_refs SET person_id=? WHERE person_id=?", (keep_id, dup_id))
+                    conn.execute("UPDATE faces SET person_id=? WHERE person_id=?", (keep_id, dup_id))
+                    conn.execute(
+                        """INSERT OR IGNORE INTO photo_people (photo_id, person_id, score, face_count, method)
+                           SELECT photo_id, ?, score, face_count, method FROM photo_people WHERE person_id=?""",
+                        (keep_id, dup_id),
+                    )
+                    conn.execute("DELETE FROM photo_people WHERE person_id=?", (dup_id,))
+                    conn.execute(
+                        """INSERT OR IGNORE INTO face_rejections (face_id, person_id, created_at)
+                           SELECT face_id, ?, created_at FROM face_rejections WHERE person_id=?""",
+                        (keep_id, dup_id),
+                    )
+                    conn.execute("DELETE FROM face_rejections WHERE person_id=?", (dup_id,))
+                    conn.execute(
+                        "UPDATE clusters SET suggested_person_id=? WHERE suggested_person_id=?",
+                        (keep_id, dup_id),
+                    )
+                    auto_nodes = conn.execute(
+                        "SELECT id, library_id FROM taxonomy_nodes WHERE auto_person_id=?",
+                        (dup_id,),
+                    ).fetchall()
+                    for node in auto_nodes:
+                        has_keep = conn.execute(
+                            "SELECT id FROM taxonomy_nodes WHERE library_id=? AND auto_person_id=?",
+                            (node["library_id"], keep_id),
+                        ).fetchone()
+                        if has_keep:
+                            conn.execute("DELETE FROM taxonomy_nodes WHERE id=?", (node["id"],))
+                        else:
+                            conn.execute(
+                                "UPDATE taxonomy_nodes SET auto_person_id=? WHERE id=?",
+                                (keep_id, node["id"]),
+                            )
+                    for tax_row in conn.execute("SELECT id, rule_json FROM taxonomy_nodes").fetchall():
+                        rule = loads(tax_row["rule_json"], {})
+                        updated_rule, changed = _rewrite_rule_person_id(rule, dup_id, keep_id)
+                        if changed:
+                            conn.execute(
+                                "UPDATE taxonomy_nodes SET rule_json=? WHERE id=?",
+                                (dumps(updated_rule), tax_row["id"]),
+                            )
+                    if not keeper.get("avatar_face_id") and not keeper.get("avatar_ref_id"):
+                        if dup.get("avatar_face_id") or dup.get("avatar_ref_id"):
+                            conn.execute(
+                                "UPDATE people SET avatar_face_id=?, avatar_ref_id=? WHERE id=?",
+                                (dup.get("avatar_face_id"), dup.get("avatar_ref_id"), keep_id),
+                            )
+                            keeper["avatar_face_id"] = dup.get("avatar_face_id")
+                            keeper["avatar_ref_id"] = dup.get("avatar_ref_id")
+                    conn.execute("DELETE FROM people WHERE id=?", (dup_id,))
+
+            conn.execute("DROP TABLE IF EXISTS people_new")
+            conn.execute(
+                """CREATE TABLE people_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    library_id INTEGER REFERENCES libraries(id) ON DELETE SET NULL,
+                    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    color TEXT NOT NULL DEFAULT '#E4572E',
+                    threshold REAL,
+                    notes TEXT,
+                    is_ignored INTEGER NOT NULL DEFAULT 0,
+                    avatar_face_id INTEGER,
+                    avatar_ref_id INTEGER,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+                )"""
+            )
+            conn.execute(
+                """INSERT INTO people_new
+                   (id, library_id, name, color, threshold, notes, is_ignored, avatar_face_id, avatar_ref_id, created_at, updated_at)
+                   SELECT id, library_id, TRIM(name), color, threshold, notes, is_ignored,
+                          avatar_face_id, avatar_ref_id, created_at, updated_at
+                   FROM people"""
+            )
+            conn.execute("DROP TABLE people")
+            conn.execute("ALTER TABLE people_new RENAME TO people")
+        return True
+    finally:
+        conn.execute("PRAGMA foreign_keys=ON")
+
+
 def init_db() -> None:
     global _initialized
     if _initialized:
@@ -308,7 +458,15 @@ def init_db() -> None:
         if "avatar_ref_id" not in cols:
             conn.execute("ALTER TABLE people ADD COLUMN avatar_ref_id INTEGER")
         conn.commit()
+        migrated = _migrate_shared_people(conn)
         _initialized = True
+        if migrated:
+            try:
+                from .services.taxonomy import sync_shared_person_nodes
+
+                sync_shared_person_nodes()
+            except Exception:
+                pass
 
 
 def q(sql: str, params: Iterable[Any] = ()) -> list[dict]:

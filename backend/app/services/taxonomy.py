@@ -243,6 +243,7 @@ def seed_taxonomy(library_id: int, force: bool = False) -> None:
         "INSERT INTO taxonomy_nodes (library_id, parent_id, name, rule_json, priority, is_system) VALUES (?,?,?,?,?,1)",
         (library_id, people_parent, "Needs attention", db.dumps({"type": "analysis_error", "value": True}), 950),
     )
+    sync_shared_person_nodes(library_id=library_id)
 
 
 def upgrade_system_rules() -> int:
@@ -298,8 +299,46 @@ def ensure_person_node(library_id: int, person_id: int, name: str) -> None:
     )
 
 
-def remove_person_node(library_id: int, person_id: int) -> None:
-    db.ex("DELETE FROM taxonomy_nodes WHERE library_id=? AND auto_person_id=?", (library_id, person_id))
+def sync_shared_person_nodes(
+    library_id: int | None = None,
+    person_id: int | None = None,
+    include_customized: bool = False,
+) -> None:
+    """Ensure shared people have Solo taxonomy nodes in eligible (non-strict) libraries."""
+    if library_id is not None:
+        lib_ids = [library_id]
+    else:
+        lib_ids = [int(r["id"]) for r in db.q("SELECT id FROM libraries ORDER BY id")]
+    if person_id is not None:
+        people_rows = db.q("SELECT id, name FROM people WHERE id=? AND is_ignored=0", (person_id,))
+    else:
+        people_rows = db.q("SELECT id, name FROM people WHERE is_ignored=0 ORDER BY id")
+    if not people_rows:
+        return
+    for lid in lib_ids:
+        settings = library_settings(lid)
+        if settings.get("organize_strict_mapped"):
+            continue
+        if not include_customized and settings.get("taxonomy_customized"):
+            continue
+        for person in people_rows:
+            ensure_person_node(lid, int(person["id"]), person["name"])
+
+
+def remove_person_node(library_id: int | None, person_id: int) -> None:
+    if library_id is None:
+        db.ex("DELETE FROM taxonomy_nodes WHERE auto_person_id=?", (person_id,))
+    else:
+        db.ex("DELETE FROM taxonomy_nodes WHERE library_id=? AND auto_person_id=?", (library_id, person_id))
+
+
+def replace_person_in_rules(source_id: int, target_id: int) -> None:
+    """Rewrite manual taxonomy rules referencing source_id so they point to target_id."""
+    for row in db.q("SELECT id, rule_json FROM taxonomy_nodes WHERE auto_person_id IS NULL"):
+        rule = db.loads(row["rule_json"], {})
+        updated_rule, changed = db._rewrite_rule_person_id(rule, source_id, target_id)
+        if changed:
+            db.ex("UPDATE taxonomy_nodes SET rule_json=? WHERE id=?", (db.dumps(updated_rule), row["id"]))
 
 
 def list_tree(library_id: int) -> list[dict]:
@@ -875,21 +914,28 @@ def person_folder_mappings(library_id: int) -> dict[int, list[dict]]:
     return out
 
 
-def assign_person_folder(person_id: int, node_id: int | None, mode: str = "solo") -> dict:
-    """Point a person to a chosen folder node (or clear their solo folder mapping)."""
+def assign_person_folder(
+    person_id: int,
+    node_id: int | None,
+    mode: str = "solo",
+    library_id: int | None = None,
+) -> dict:
+    """Point a person to a chosen folder node in a library (or clear their solo folder mapping)."""
     person = db.q1("SELECT * FROM people WHERE id=?", (person_id,))
     if not person:
         raise ValueError("Person not found")
-    library_id = person["library_id"]
     if mode not in ("solo", "include"):
         raise ValueError(f"Unsupported mapping mode: {mode}")
 
     target_node = None
     if node_id is not None:
-        target_node = db.q1(
-            "SELECT * FROM taxonomy_nodes WHERE id=? AND library_id=?",
-            (node_id, library_id),
-        )
+        if library_id is not None:
+            target_node = db.q1(
+                "SELECT * FROM taxonomy_nodes WHERE id=? AND library_id=?",
+                (node_id, library_id),
+            )
+        else:
+            target_node = db.q1("SELECT * FROM taxonomy_nodes WHERE id=?", (node_id,))
         if not target_node:
             raise ValueError("Target folder not found in this library")
         has_child = db.scalar(
@@ -897,9 +943,15 @@ def assign_person_folder(person_id: int, node_id: int | None, mode: str = "solo"
         )
         if has_child:
             raise ValueError("Pick a destination folder rather than a folder group")
+        target_library_id = int(target_node["library_id"])
+    else:
+        raw_lib_id = library_id if library_id is not None else person.get("library_id")
+        if raw_lib_id is None:
+            raise ValueError("library_id is required when clearing folder mapping")
+        target_library_id = int(raw_lib_id)
 
-    # Clear previous solo mappings for this person across other nodes
-    all_nodes = db.q("SELECT * FROM taxonomy_nodes WHERE library_id=?", (library_id,))
+    # Clear previous solo mappings for this person across other nodes in this library
+    all_nodes = db.q("SELECT * FROM taxonomy_nodes WHERE library_id=?", (target_library_id,))
     with db.tx() as conn:
         for existing in all_nodes:
             eid = existing["id"]
@@ -947,5 +999,5 @@ def assign_person_folder(person_id: int, node_id: int | None, mode: str = "solo"
         "ok": True,
         "person_id": person_id,
         "node_id": target_node["id"] if target_node else None,
-        "mapped_folders": person_folder_mappings(library_id).get(person_id, []),
+        "mapped_folders": person_folder_mappings(target_library_id).get(person_id, []),
     }

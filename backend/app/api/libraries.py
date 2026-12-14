@@ -26,7 +26,7 @@ def _library_summary(lib: dict) -> dict:
     analyzed = db.scalar(
         "SELECT COUNT(*) FROM photos WHERE library_id=? AND is_missing=0 AND faces_analyzed=1", (lib["id"],), default=0
     )
-    people = db.scalar("SELECT COUNT(*) FROM people WHERE library_id=?", (lib["id"],), default=0)
+    people = db.scalar("SELECT COUNT(*) FROM people", default=0)
     active = jobs.active_job(lib["id"])
     return {
         "id": lib["id"],
@@ -170,6 +170,9 @@ def delete_library(library_id: int):
     lib = get_library(library_id)
     jobs.cancel_library_jobs(library_id)
     db.ex("DELETE FROM libraries WHERE id=?", (library_id,))
+    db.ex(
+        "UPDATE people SET avatar_face_id=NULL WHERE avatar_face_id IS NOT NULL AND avatar_face_id NOT IN (SELECT id FROM faces)"
+    )
     return {"ok": True, "removed": lib["name"], "files_untouched": True}
 
 

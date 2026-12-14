@@ -13,53 +13,89 @@ from .. import db
 from ..config import PERSON_COLORS, REF_DIR
 from ..ml.face import get_face_engine
 from .matching import rebuild_photo_people
-from .taxonomy import ensure_person_node, person_folder_mappings, remove_person_node
+from .taxonomy import (
+    ensure_person_node,
+    person_folder_mappings,
+    remove_person_node,
+    replace_person_in_rules,
+    sync_shared_person_nodes,
+)
 
 log = logging.getLogger("photoflow.people")
 
 
-def schedule_rematch(library_id: int) -> None:
+def _analyzed_library_ids() -> list[int]:
+    rows = db.q(
+        """SELECT DISTINCT library_id FROM photos
+           WHERE is_missing=0 AND (faces_analyzed=1 OR id IN (SELECT photo_id FROM faces))
+           ORDER BY library_id"""
+    )
+    return [int(r["library_id"]) for r in rows]
+
+
+def schedule_rematch(library_id: int | None = None, all_libraries: bool = False) -> None:
     from . import jobs
 
-    try:
-        jobs.create_job(library_id, "match", {})
-    except Exception as exc:
-        log.warning("could not schedule rematch: %s", exc)
+    targets: list[int] = []
+    if library_id is not None:
+        targets.append(int(library_id))
+    if all_libraries or library_id is None:
+        for lid in _analyzed_library_ids():
+            if lid not in targets:
+                targets.append(lid)
+    for lid in targets:
+        try:
+            jobs.create_job(lid, "match", {})
+        except Exception as exc:
+            log.warning("could not schedule rematch for library #%d: %s", lid, exc)
 
 
-def _next_color(library_id: int) -> str:
-    count = db.scalar("SELECT COUNT(*) FROM people WHERE library_id=?", (library_id,), default=0)
+def _next_color() -> str:
+    count = db.scalar("SELECT COUNT(*) FROM people", default=0)
     return PERSON_COLORS[count % len(PERSON_COLORS)]
 
 
-def create_person(library_id: int, name: str, color: str | None = None, threshold: float | None = None) -> dict:
+def create_person(library_id: int | None, name: str, color: str | None = None, threshold: float | None = None) -> dict:
     name = name.strip()
     if not name:
         raise ValueError("Name is required")
-    existing = db.q1("SELECT * FROM people WHERE library_id=? AND name=?", (library_id, name))
+    existing = db.q1("SELECT * FROM people WHERE LOWER(name)=LOWER(?)", (name,))
     if existing:
         raise ValueError(f"A person named '{name}' already exists")
     person_id = db.ex(
         "INSERT INTO people (library_id, name, color, threshold) VALUES (?,?,?,?)",
-        (library_id, name, color or _next_color(library_id), threshold),
+        (library_id, name, color or _next_color(), threshold),
     )
-    ensure_person_node(library_id, person_id, name)
-    log.info("Created person #%d '%s' in library #%d", person_id, name, library_id)
-    return get_person(person_id)
+    if library_id is not None:
+        ensure_person_node(library_id, person_id, name)
+    sync_shared_person_nodes(person_id=person_id)
+    log.info("Created person #%d '%s' (origin library=%s)", person_id, name, library_id)
+    return get_person(person_id, library_id=library_id)
 
 
-def person_cover_data(person: dict) -> dict:
+def person_cover_data(person: dict, library_id: int | None = None) -> dict:
     """Resolve face/reference covers and the preferred profile DP for a person."""
     person_id = person["id"]
-    covers = [
-        r["id"] for r in db.q(
-            """SELECT f.id FROM faces f JOIN photos p ON p.id=f.photo_id
-               WHERE f.person_id=? AND f.match_status IN ('auto','confirmed')
-               AND p.is_missing=0 AND f.crop_path IS NOT NULL
-               ORDER BY f.quality DESC LIMIT 4""",
-            (person_id,),
-        )
-    ]
+    if library_id is not None:
+        covers = [
+            r["id"] for r in db.q(
+                """SELECT f.id FROM faces f JOIN photos p ON p.id=f.photo_id
+                   WHERE f.person_id=? AND f.match_status IN ('auto','confirmed')
+                   AND p.is_missing=0 AND f.crop_path IS NOT NULL
+                   ORDER BY (CASE WHEN p.library_id=? THEN 0 ELSE 1 END), f.quality DESC LIMIT 4""",
+                (person_id, library_id),
+            )
+        ]
+    else:
+        covers = [
+            r["id"] for r in db.q(
+                """SELECT f.id FROM faces f JOIN photos p ON p.id=f.photo_id
+                   WHERE f.person_id=? AND f.match_status IN ('auto','confirmed')
+                   AND p.is_missing=0 AND f.crop_path IS NOT NULL
+                   ORDER BY f.quality DESC LIMIT 4""",
+                (person_id,),
+            )
+        ]
     cover_refs = [
         r["id"] for r in db.q(
             "SELECT id FROM person_refs WHERE person_id=? ORDER BY id LIMIT 4",
@@ -109,42 +145,86 @@ def person_cover_data(person: dict) -> dict:
     }
 
 
-def get_person(person_id: int) -> dict:
+def get_person(person_id: int, library_id: int | None = None) -> dict:
     person = db.q1("SELECT * FROM people WHERE id=?", (person_id,))
     if not person:
         raise ValueError("Person not found")
-    person["photo_count"] = db.scalar(
-        "SELECT COUNT(*) FROM photo_people WHERE person_id=?", (person_id,), default=0
+    total_photo_count = db.scalar(
+        """SELECT COUNT(*) FROM photo_people pp JOIN photos p ON p.id=pp.photo_id
+           WHERE pp.person_id=? AND p.is_missing=0""",
+        (person_id,),
+        default=0,
     )
+    if library_id is not None:
+        person["photo_count"] = db.scalar(
+            """SELECT COUNT(*) FROM photo_people pp JOIN photos p ON p.id=pp.photo_id
+               WHERE pp.person_id=? AND p.library_id=? AND p.is_missing=0""",
+            (person_id, library_id),
+            default=0,
+        )
+        person["review_face_count"] = db.scalar(
+            """SELECT COUNT(*) FROM faces f JOIN photos p ON p.id=f.photo_id
+               WHERE f.person_id=? AND p.library_id=? AND p.is_missing=0 AND f.match_status='review'""",
+            (person_id, library_id),
+            default=0,
+        )
+        folder_lib_id = library_id
+    else:
+        person["photo_count"] = total_photo_count
+        person["review_face_count"] = db.scalar(
+            """SELECT COUNT(*) FROM faces f JOIN photos p ON p.id=f.photo_id
+               WHERE f.person_id=? AND p.is_missing=0 AND f.match_status='review'""",
+            (person_id,),
+            default=0,
+        )
+        folder_lib_id = person.get("library_id")
+    person["total_photo_count"] = total_photo_count
     person["ref_count"] = db.scalar(
         "SELECT COUNT(*) FROM person_refs WHERE person_id=?", (person_id,), default=0
     )
-    person.update(person_cover_data(person))
-    person["mapped_folders"] = person_folder_mappings(person["library_id"]).get(person_id, [])
+    person.update(person_cover_data(person, library_id=library_id))
+    person["mapped_folders"] = person_folder_mappings(folder_lib_id).get(person_id, []) if folder_lib_id else []
     return person
 
 
 def list_people(library_id: int) -> list[dict]:
-    people = db.q("SELECT * FROM people WHERE library_id=? ORDER BY id", (library_id,))
+    people = db.q("SELECT * FROM people ORDER BY id")
     folder_map = person_folder_mappings(library_id)
     for person in people:
+        pid = person["id"]
         person["photo_count"] = db.scalar(
-            "SELECT COUNT(*) FROM photo_people WHERE person_id=?", (person["id"],), default=0
+            """SELECT COUNT(*) FROM photo_people pp JOIN photos p ON p.id=pp.photo_id
+               WHERE pp.person_id=? AND p.library_id=? AND p.is_missing=0""",
+            (pid, library_id),
+            default=0,
+        )
+        person["total_photo_count"] = db.scalar(
+            """SELECT COUNT(*) FROM photo_people pp JOIN photos p ON p.id=pp.photo_id
+               WHERE pp.person_id=? AND p.is_missing=0""",
+            (pid,),
+            default=0,
         )
         person["ref_count"] = db.scalar(
-            "SELECT COUNT(*) FROM person_refs WHERE person_id=?", (person["id"],), default=0
+            "SELECT COUNT(*) FROM person_refs WHERE person_id=?", (pid,), default=0
         )
-        person.update(person_cover_data(person))
+        person.update(person_cover_data(person, library_id=library_id))
         person["review_face_count"] = db.scalar(
-            "SELECT COUNT(*) FROM faces WHERE person_id=? AND match_status='review'",
-            (person["id"],), default=0,
+            """SELECT COUNT(*) FROM faces f JOIN photos p ON p.id=f.photo_id
+               WHERE f.person_id=? AND p.library_id=? AND p.is_missing=0 AND f.match_status='review'""",
+            (pid, library_id),
+            default=0,
         )
-        person["mapped_folders"] = folder_map.get(person["id"], [])
-    people.sort(key=lambda p: (-p["photo_count"], p["name"].lower()))
+        person["mapped_folders"] = folder_map.get(pid, [])
+    people.sort(key=lambda p: (-p["photo_count"], -p["total_photo_count"], p["name"].lower()))
     return people
 
 
-def set_person_avatar(person_id: int, face_id: int | None = None, ref_id: int | None = None) -> dict:
+def set_person_avatar(
+    person_id: int,
+    face_id: int | None = None,
+    ref_id: int | None = None,
+    library_id: int | None = None,
+) -> dict:
     """Pin a face or reference image as a person's display photo (or clear back to auto)."""
     person = db.q1("SELECT * FROM people WHERE id=?", (person_id,))
     if not person:
@@ -173,24 +253,24 @@ def set_person_avatar(person_id: int, face_id: int | None = None, ref_id: int | 
         "UPDATE people SET avatar_face_id=?, avatar_ref_id=?, updated_at=datetime('now') WHERE id=?",
         (new_face_id, new_ref_id, person_id),
     )
-    return get_person(person_id)
+    return get_person(person_id, library_id=library_id)
 
 
-def update_person(person_id: int, fields: dict) -> dict:
+def update_person(person_id: int, fields: dict, library_id: int | None = None) -> dict:
     person = db.q1("SELECT * FROM people WHERE id=?", (person_id,))
     if not person:
         raise ValueError("Person not found")
     allowed = {"name", "color", "threshold", "notes", "is_ignored"}
     updates = {k: v for k, v in fields.items() if k in allowed}
     if not updates:
-        return get_person(person_id)
+        return get_person(person_id, library_id=library_id)
     if "name" in updates:
         name = str(updates["name"]).strip()
         if not name:
             raise ValueError("Name cannot be empty")
         duplicate = db.q1(
-            "SELECT id FROM people WHERE library_id=? AND name=? AND id!=?",
-            (person["library_id"], name, person_id),
+            "SELECT id FROM people WHERE LOWER(name)=LOWER(?) AND id!=?",
+            (name, person_id),
         )
         if duplicate:
             raise ValueError(f"A person named '{name}' already exists")
@@ -201,31 +281,62 @@ def update_person(person_id: int, fields: dict) -> dict:
         list(updates.values()) + [person_id],
     )
     if "name" in updates:
-        ensure_person_node(person["library_id"], person_id, updates["name"])
-    return get_person(person_id)
+        db.ex(
+            "UPDATE taxonomy_nodes SET name=? WHERE auto_person_id=?",
+            (f"Solo – {updates['name']}", person_id),
+        )
+        if library_id is not None:
+            ensure_person_node(library_id, person_id, updates["name"])
+    return get_person(person_id, library_id=library_id)
 
 
 def delete_person(person_id: int, library_id: int | None = None) -> None:
     person = db.q1("SELECT * FROM people WHERE id=?", (person_id,))
     if not person:
         return
+    affected_libs = [
+        int(r["library_id"])
+        for r in db.q(
+            """SELECT DISTINCT p.library_id FROM photos p
+               WHERE p.id IN (
+                   SELECT photo_id FROM photo_people WHERE person_id=?
+                   UNION
+                   SELECT photo_id FROM faces WHERE person_id=?
+               )""",
+            (person_id, person_id),
+        )
+    ]
     ref_rows = db.q("SELECT ref_path FROM person_refs WHERE person_id=?", (person_id,))
     db.ex("UPDATE faces SET person_id=NULL, match_status='unassigned', is_confirmed=0 WHERE person_id=?", (person_id,))
-    remove_person_node(person["library_id"], person_id)
+    db.ex("UPDATE clusters SET suggested_person_id=NULL WHERE suggested_person_id=?", (person_id,))
+    remove_person_node(None, person_id)
     db.ex("DELETE FROM people WHERE id=?", (person_id,))
     for row in ref_rows:
         _unlink_owned_ref(row["ref_path"])
-    rebuild_photo_people(person["library_id"])
-    schedule_rematch(person["library_id"])
+    for lid in affected_libs:
+        rebuild_photo_people(lid)
+    schedule_rematch(library_id, all_libraries=True)
 
 
-def merge_people(source_id: int, target_id: int) -> dict:
+def merge_people(source_id: int, target_id: int, library_id: int | None = None) -> dict:
     if source_id == target_id:
         raise ValueError("Cannot merge a person into themselves")
     source = db.q1("SELECT * FROM people WHERE id=?", (source_id,))
     target = db.q1("SELECT * FROM people WHERE id=?", (target_id,))
-    if not source or not target or source["library_id"] != target["library_id"]:
-        raise ValueError("Both people must exist in the same library")
+    if not source or not target:
+        raise ValueError("Both people must exist")
+    affected_libs = [
+        int(r["library_id"])
+        for r in db.q(
+            """SELECT DISTINCT p.library_id FROM photos p
+               WHERE p.id IN (
+                   SELECT photo_id FROM photo_people WHERE person_id IN (?,?)
+                   UNION
+                   SELECT photo_id FROM faces WHERE person_id IN (?,?)
+               )""",
+            (source_id, target_id, source_id, target_id),
+        )
+    ]
     db.ex("UPDATE person_refs SET person_id=? WHERE person_id=?", (target_id, source_id))
     db.ex(
         "UPDATE faces SET person_id=?, is_confirmed=1, match_status='confirmed' WHERE person_id=? AND match_status != 'rejected'",
@@ -235,6 +346,7 @@ def merge_people(source_id: int, target_id: int) -> dict:
         "UPDATE faces SET person_id=NULL, is_confirmed=0 WHERE person_id=? AND match_status='rejected'",
         (source_id,),
     )
+    db.ex("UPDATE clusters SET suggested_person_id=? WHERE suggested_person_id=?", (target_id, source_id))
     if not target.get("avatar_face_id") and not target.get("avatar_ref_id"):
         if source.get("avatar_face_id") or source.get("avatar_ref_id"):
             db.ex(
@@ -242,13 +354,18 @@ def merge_people(source_id: int, target_id: int) -> dict:
                 (source.get("avatar_face_id"), source.get("avatar_ref_id"), target_id),
             )
     db.ex("DELETE FROM face_rejections WHERE person_id=?", (source_id,))
+    remove_person_node(None, source_id)
+    replace_person_in_rules(source_id, target_id)
     db.ex("DELETE FROM people WHERE id=?", (source_id,))
-    remove_person_node(source["library_id"], source_id)
-    ensure_person_node(target["library_id"], target_id, target["name"])
-    rebuild_photo_people(target["library_id"])
-    schedule_rematch(target["library_id"])
+    db.ex(
+        "UPDATE taxonomy_nodes SET name=? WHERE auto_person_id=?",
+        (f"Solo – {target['name']}", target_id),
+    )
+    for lid in affected_libs:
+        rebuild_photo_people(lid)
+    schedule_rematch(library_id, all_libraries=True)
     log.info("Merged person #%d ('%s') into #%d ('%s')", source_id, source["name"], target_id, target["name"])
-    return get_person(target_id)
+    return get_person(target_id, library_id=library_id)
 
 
 def _unlink_owned_ref(ref_path: str | None) -> None:
@@ -372,14 +489,14 @@ def _add_refs_from_cluster(person_id: int, face_ids: list[int], limit: int = 6) 
     return added
 
 
-def remove_reference(person_id: int, ref_id: int) -> dict:
+def remove_reference(person_id: int, ref_id: int, library_id: int | None = None) -> dict:
     ref = db.q1("SELECT * FROM person_refs WHERE id=? AND person_id=?", (ref_id, person_id))
     if not ref:
         raise ValueError("Reference not found")
     db.ex("UPDATE people SET avatar_ref_id=NULL WHERE id=? AND avatar_ref_id=?", (person_id, ref_id))
     db.ex("DELETE FROM person_refs WHERE id=?", (ref_id,))
     _unlink_owned_ref(ref["ref_path"])
-    schedule_rematch(db.scalar("SELECT library_id FROM people WHERE id=?", (person_id,)))
+    schedule_rematch(library_id, all_libraries=True)
     return {"ok": True}
 
 
@@ -387,13 +504,26 @@ def list_references(person_id: int) -> list[dict]:
     return db.q("SELECT * FROM person_refs WHERE person_id=? ORDER BY id", (person_id,))
 
 
-def assign_faces_to_person(face_ids: list[int], person_id: int, add_refs: bool = True) -> int:
+def assign_faces_to_person(
+    face_ids: list[int],
+    person_id: int,
+    add_refs: bool = True,
+    library_id: int | None = None,
+) -> int:
     if not face_ids:
         return 0
     person = db.q1("SELECT * FROM people WHERE id=?", (person_id,))
     if not person:
         raise ValueError("Person not found")
     placeholders = ",".join("?" for _ in face_ids)
+    affected_libs = [
+        int(r["library_id"])
+        for r in db.q(
+            f"""SELECT DISTINCT p.library_id FROM faces f JOIN photos p ON p.id=f.photo_id
+                WHERE f.id IN ({placeholders})""",
+            face_ids,
+        )
+    ]
     db.ex(
         f"DELETE FROM face_rejections WHERE person_id=? AND face_id IN ({placeholders})",
         [person_id] + face_ids,
@@ -405,8 +535,10 @@ def assign_faces_to_person(face_ids: list[int], person_id: int, add_refs: bool =
     )
     if add_refs:
         _add_refs_from_cluster(person_id, face_ids, limit=5)
-    rebuild_photo_people(person["library_id"])
-    schedule_rematch(person["library_id"])
+    for lid in affected_libs:
+        rebuild_photo_people(lid)
+    primary_lib = library_id if library_id is not None else (affected_libs[0] if affected_libs else None)
+    schedule_rematch(primary_lib, all_libraries=add_refs)
     return len(face_ids)
 
 
@@ -416,7 +548,7 @@ def assign_clusters(library_id: int, cluster_ids: list[int], person_id: int | No
         raise ValueError("Select at least one cluster")
     person = None
     if person_id:
-        person = db.q1("SELECT * FROM people WHERE id=? AND library_id=?", (person_id, library_id))
+        person = db.q1("SELECT * FROM people WHERE id=?", (person_id,))
         if not person:
             raise ValueError("Person not found")
     elif new_name:
@@ -450,7 +582,7 @@ def assign_clusters(library_id: int, cluster_ids: list[int], person_id: int | No
         [person_id] + cluster_ids,
     )
     rebuild_photo_people(library_id)
-    schedule_rematch(library_id)
+    schedule_rematch(library_id, all_libraries=add_refs)
     log.info("Assigned %d cluster(s) (%d face(s)) to person #%d in library #%d", len(cluster_ids), len(face_ids), person_id, library_id)
     return {"person_id": person_id, "faces": len(face_ids)}
 

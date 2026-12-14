@@ -153,7 +153,7 @@ export function PeoplePage() {
       <PageHeader
         eyebrow={<><Users size={14} /> People & face recognition</>}
         title="The people in your story"
-        description="Name a face once and PhotoFlow finds them across your library, sharpening accuracy with every confirmation."
+        description="People profiles and references are shared across all your folders — name someone once and PhotoFlow recognizes them everywhere."
         actions={
           <button className="btn btn--primary" onClick={() => setAddOpen(true)}>
             <UserPlus size={16} /> Add person
@@ -172,7 +172,7 @@ export function PeoplePage() {
         <Segmented value={tab} options={tabs} onChange={setTab} label="People sections" />
         <span className="people-toolbar__hint">
           {tab === 'people'
-            ? 'Open a person to add references and fine-tune matching.'
+            ? 'Profiles are shared across all library folders. Open a person to add references or map a destination folder.'
             : tab === 'clusters'
               ? 'Unnamed faces that appear together. Name one to teach the engine.'
               : 'Matches that were close but not certain. A quick yes or no helps a lot.'}

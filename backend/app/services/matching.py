@@ -25,9 +25,10 @@ def _person_prototypes(library_id: int, person: dict) -> np.ndarray | None:
         except Exception:
             continue
     confirmed = db.q(
-        """SELECT embedding FROM faces WHERE person_id=? AND match_status='confirmed'
-           ORDER BY quality DESC LIMIT 400""",
-        (person["id"],),
+        """SELECT f.embedding FROM faces f JOIN photos p ON p.id=f.photo_id
+           WHERE f.person_id=? AND f.match_status='confirmed' AND p.is_missing=0
+           ORDER BY (CASE WHEN p.library_id=? THEN 0 ELSE 1 END), f.quality DESC LIMIT 400""",
+        (person["id"], library_id),
     )
     for row in confirmed:
         try:
@@ -73,7 +74,7 @@ def run_matching(ctx, library_id: int, start: float = 0.0, end: float = 1.0) -> 
     high_conf = float(settings.get("high_conf", 0.55))
     review_band = float(settings.get("review_band", 0.09))
 
-    people = db.q("SELECT * FROM people WHERE library_id=? AND is_ignored=0 ORDER BY id", (library_id,))
+    people = db.q("SELECT * FROM people WHERE is_ignored=0 ORDER BY id")
     protos: list[tuple[dict, np.ndarray]] = []
     for person in people:
         proto = _person_prototypes(library_id, person)
@@ -161,7 +162,9 @@ def run_matching(ctx, library_id: int, start: float = 0.0, end: float = 1.0) -> 
                 (int(r["face_id"]), int(r["person_id"]))
                 for r in db.q(
                     """SELECT fr.face_id, fr.person_id FROM face_rejections fr
-                       JOIN people pe ON pe.id=fr.person_id WHERE pe.library_id=?""",
+                       JOIN faces f ON f.id=fr.face_id
+                       JOIN photos p ON p.id=f.photo_id
+                       WHERE p.library_id=?""",
                     (library_id,),
                 )
             }
@@ -231,9 +234,9 @@ def run_matching(ctx, library_id: int, start: float = 0.0, end: float = 1.0) -> 
     db.ex(
         """UPDATE faces SET person_id=NULL, match_score=NULL, match_margin=NULL,
            match_status='unassigned'
-           WHERE match_status='auto' AND person_id NOT IN (SELECT id FROM people WHERE library_id=?)
+           WHERE match_status='auto' AND person_id NOT IN (SELECT id FROM people WHERE is_ignored=0)
            AND id IN (SELECT f.id FROM faces f JOIN photos p ON p.id=f.photo_id WHERE p.library_id=?)""",
-        (library_id, library_id),
+        (library_id,),
     )
 
     ctx.progress(total, total, "Rebuilding per-photo identities")

@@ -163,6 +163,7 @@ class ImportFoldersRequest(BaseModel):
 class PersonFolderAssign(BaseModel):
     node_id: int | None = None
     mode: str = "solo"
+    library_id: int | None = None
 
 
 class DuplicateMoveRequest(BaseModel):

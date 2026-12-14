@@ -175,13 +175,14 @@ export interface PersonRef {
 
 export interface Person {
   id: number
-  library_id: number
+  library_id: number | null
   name: string
   color: string
   threshold: number | null
   notes: string | null
   is_ignored: number
   photo_count: number
+  total_photo_count?: number
   ref_count: number
   cover_face_ids: number[]
   cover_ref_ids?: number[]

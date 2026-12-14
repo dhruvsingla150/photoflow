@@ -49,6 +49,7 @@ def make_image():
 @pytest.fixture()
 def make_library(tmp_path: Path):
     created_ids: list[int] = []
+    pre_people = {int(r["id"]) for r in db.q("SELECT id FROM people")}
 
     def _create(name: str = "Test Lib", analyze: bool = False) -> tuple[int, Path, Path]:
         root = tmp_path / f"lib_{len(created_ids)}"
@@ -64,3 +65,8 @@ def make_library(tmp_path: Path):
     yield _create
     for lid in created_ids:
         db.ex("DELETE FROM libraries WHERE id=?", (lid,))
+    for row in db.q("SELECT id FROM people"):
+        pid = int(row["id"])
+        if pid not in pre_people:
+            db.ex("DELETE FROM people WHERE id=?", (pid,))
+            shutil.rmtree(Path(os.environ["PHOTOFLOW_DATA_DIR"]) / "cache" / "refs" / str(pid), ignore_errors=True)

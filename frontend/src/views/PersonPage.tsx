@@ -62,8 +62,8 @@ export function PersonPage() {
   const removedIds = useRef(new Set<number>())
 
   const personQuery = useQuery({
-    queryKey: ['person', personId],
-    queryFn: () => api.get<Person>(`/api/people/${personId}`),
+    queryKey: ['person', personId, libraryId],
+    queryFn: () => api.get<Person>(`/api/people/${personId}?library_id=${libraryId}`),
     enabled: Number.isFinite(personId) && !removedIds.current.has(personId),
   })
   const peopleQuery = useQuery({
@@ -150,7 +150,7 @@ export function PersonPage() {
   }
 
   const update = useMutation({
-    mutationFn: (payload: Record<string, unknown>) => api.patch<Person>(`/api/people/${personId}`, payload),
+    mutationFn: (payload: Record<string, unknown>) => api.patch<Person>(`/api/people/${personId}?library_id=${libraryId}`, payload),
     onSuccess: () => {
       invalidate()
       setEditOpen(false)
@@ -161,7 +161,7 @@ export function PersonPage() {
 
   const assignFolder = useMutation({
     mutationFn: (nodeId: number | null) =>
-      api.post(`/api/people/${personId}/folder`, { node_id: nodeId, mode: 'solo' }),
+      api.post(`/api/people/${personId}/folder`, { node_id: nodeId, mode: 'solo', library_id: libraryId }),
     onSuccess: (_data, nodeId) => {
       invalidate()
       toast.success(
@@ -179,12 +179,12 @@ export function PersonPage() {
     setUploading(true)
     try {
       const result = await api.upload<{ added: { id: number }[]; errors: { filename: string; error: string }[] }>(
-        `/api/people/${personId}/refs`,
+        `/api/people/${personId}/refs?library_id=${libraryId}`,
         Array.from(files),
       )
       if (result.added.length) {
         if (asAvatar && result.added[0]?.id) {
-          await api.post(`/api/people/${personId}/avatar`, { ref_id: result.added[0].id })
+          await api.post(`/api/people/${personId}/avatar?library_id=${libraryId}`, { ref_id: result.added[0].id })
           setAvatarOpen(false)
           toast.success('Profile photo updated', 'Matching will also refresh in the background.')
         } else {
@@ -205,7 +205,7 @@ export function PersonPage() {
 
   const setAvatar = useMutation({
     mutationFn: (payload: { face_id?: number | null; ref_id?: number | null }) =>
-      api.post<Person>(`/api/people/${personId}/avatar`, payload),
+      api.post<Person>(`/api/people/${personId}/avatar?library_id=${libraryId}`, payload),
     onSuccess: (_data, payload) => {
       invalidate()
       setAvatarOpen(false)
@@ -217,7 +217,7 @@ export function PersonPage() {
   })
 
   const removeRef = useMutation({
-    mutationFn: (refId: number) => api.delete(`/api/people/${personId}/refs/${refId}`),
+    mutationFn: (refId: number) => api.delete(`/api/people/${personId}/refs/${refId}?library_id=${libraryId}`),
     onSuccess: () => {
       invalidate()
       toast.info('Reference removed')
@@ -226,7 +226,7 @@ export function PersonPage() {
   })
 
   const useFace = useMutation({
-    mutationFn: (faceId: number) => api.post(`/api/people/${personId}/refs/from-face`, { face_id: faceId }),
+    mutationFn: (faceId: number) => api.post(`/api/people/${personId}/refs/from-face?library_id=${libraryId}`, { face_id: faceId }),
     onSuccess: () => {
       invalidate()
       toast.success('Face added as reference')
@@ -244,7 +244,7 @@ export function PersonPage() {
   })
 
   const remove = useMutation({
-    mutationFn: () => api.delete(`/api/people/${personId}`),
+    mutationFn: () => api.delete(`/api/people/${personId}?library_id=${libraryId}`),
     onSuccess: () => {
       removedIds.current.add(personId)
       queryClient.removeQueries({ queryKey: ['person', personId] })
@@ -257,7 +257,7 @@ export function PersonPage() {
   })
 
   const merge = useMutation({
-    mutationFn: () => api.post<Person>('/api/people/merge', { source_id: personId, target_id: Number(mergeTarget) }),
+    mutationFn: () => api.post<Person>(`/api/people/merge?library_id=${libraryId}`, { source_id: personId, target_id: Number(mergeTarget) }),
     onSuccess: (target) => {
       removedIds.current.add(personId)
       queryClient.removeQueries({ queryKey: ['person', personId] })
@@ -309,7 +309,12 @@ export function PersonPage() {
           <span className="eyebrow"><ScanFace size={13} /> Person</span>
           <h1>{person.name}</h1>
           <div className="person-hero__stats">
-            <span><strong>{formatNumber(person.photo_count)}</strong> {person.photo_count === 1 ? 'photo' : 'photos'}</span>
+            <span>
+              <strong>{formatNumber(person.photo_count)}</strong> {person.photo_count === 1 ? 'photo' : 'photos'}
+              {person.total_photo_count !== undefined && person.total_photo_count > person.photo_count
+                ? ` (${formatNumber(person.total_photo_count)} total)`
+                : ''}
+            </span>
             <span><strong>{formatNumber(refs.length)}</strong> {refs.length === 1 ? 'reference' : 'references'}</span>
             <span><strong>{formatNumber(faces.length)}</strong> {faces.length === 1 ? 'face' : 'faces'} seen</span>
             {person.review_face_count ? <span className="person-hero__review">{person.review_face_count} to review</span> : null}
@@ -759,7 +764,7 @@ export function PersonPage() {
         title={`Remove ${person.name}?`}
         body={
           <>
-            Their references are cleared and faces become unassigned. <strong>No photo or file is deleted.</strong>
+            Their shared profile and references are removed across libraries, and matched faces become unassigned. <strong>No photo or file is deleted.</strong>
           </>
         }
         confirmLabel="Remove person"

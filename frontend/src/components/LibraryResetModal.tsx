@@ -170,7 +170,7 @@ export function LibraryResetModal({
                   onChange={(e) => setClearPeople(e.target.checked)}
                   disabled={busy}
                 />
-                <span>Also clear named people & references</span>
+                <span>Also delete unused people profiles created in this library</span>
               </label>
               <button
                 className="btn btn--soft btn--small"

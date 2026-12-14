@@ -29,7 +29,7 @@ def get_stats(library_id: int) -> dict:
     analyzed = db.scalar(
         "SELECT COUNT(*) FROM photos WHERE library_id=? AND is_missing=0 AND faces_analyzed=1", (library_id,), default=0
     )
-    people = db.scalar("SELECT COUNT(*) FROM people WHERE library_id=?", (library_id,), default=0)
+    people = db.scalar("SELECT COUNT(*) FROM people", default=0)
     faces = db.scalar(
         "SELECT COUNT(*) FROM faces f JOIN photos p ON p.id=f.photo_id WHERE p.library_id=? AND p.is_missing=0",
         (library_id,), default=0,
@@ -104,12 +104,17 @@ def get_stats(library_id: int) -> dict:
 
 
 def get_albums(library_id: int) -> dict:
-    people = db.q("SELECT * FROM people WHERE library_id=? ORDER BY id", (library_id,))
+    people = db.q("SELECT * FROM people ORDER BY id")
     person_map = {p["id"]: p for p in people}
     people_cards = []
     for person in people:
-        count = db.scalar("SELECT COUNT(*) FROM photo_people WHERE person_id=?", (person["id"],), default=0)
-        cover_info = person_cover_data(person)
+        count = db.scalar(
+            """SELECT COUNT(*) FROM photo_people pp JOIN photos p ON p.id=pp.photo_id
+               WHERE pp.person_id=? AND p.library_id=? AND p.is_missing=0""",
+            (person["id"], library_id),
+            default=0,
+        )
+        cover_info = person_cover_data(person, library_id=library_id)
         people_cards.append(
             {
                 "id": person["id"], "name": person["name"], "color": person["color"],
@@ -118,8 +123,9 @@ def get_albums(library_id: int) -> dict:
                 "cover_ref_ids": cover_info["cover_ref_ids"],
                 "avatar_url": cover_info["avatar_url"],
                 "threshold": person["threshold"], "review_count": db.scalar(
-                    "SELECT COUNT(*) FROM faces WHERE person_id=? AND match_status='review'",
-                    (person["id"],), default=0,
+                    """SELECT COUNT(*) FROM faces f JOIN photos p ON p.id=f.photo_id
+                       WHERE f.person_id=? AND p.library_id=? AND p.is_missing=0 AND f.match_status='review'""",
+                    (person["id"], library_id), default=0,
                 ),
             }
         )
@@ -141,9 +147,9 @@ def get_albums(library_id: int) -> dict:
         cover = db.q1(
             """SELECT ph.id FROM photo_people pa JOIN photo_people pb ON pb.photo_id=pa.photo_id
                JOIN photos ph ON ph.id=pa.photo_id
-               WHERE pa.person_id=? AND pb.person_id=? AND ph.is_missing=0
+               WHERE pa.person_id=? AND pb.person_id=? AND ph.library_id=? AND ph.is_missing=0
                ORDER BY COALESCE(ph.top_face_quality,0) DESC LIMIT 1""",
-            (a["id"], b["id"]),
+            (a["id"], b["id"], library_id),
         )
         pairs.append(
             {
@@ -223,7 +229,7 @@ def _build_constellation(library_id: int, max_items: int = 900) -> tuple[list[di
 
     person_info: dict[int, tuple[int, str, str, float]] = {}
     people_color_by_id: dict[int, str] = {
-        int(p["id"]): p["color"] for p in db.q("SELECT id, color FROM people WHERE library_id=?", (library_id,))
+        int(p["id"]): p["color"] for p in db.q("SELECT id, color FROM people")
     }
     tag_info: dict[int, tuple[int, str, str, float]] = {}
     if ids:

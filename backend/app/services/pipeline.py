@@ -146,6 +146,7 @@ def reset_library(library_id: int, scope: str = "analysis", clear_people: bool =
     if not jobs.wait_for_library_idle(library_id, timeout=4.0):
         raise ValueError("A background job is still stopping. Wait a moment and try reset again.")
 
+    ref_paths_to_unlink: list[str] = []
     with db.tx() as conn:
         if scope == "analysis":
             conn.execute("DELETE FROM faces WHERE photo_id IN (SELECT id FROM photos WHERE library_id=?)", (library_id,))
@@ -181,7 +182,32 @@ def reset_library(library_id: int, scope: str = "analysis", clear_people: bool =
 
         if clear_people or scope == "all":
             conn.execute("DELETE FROM taxonomy_nodes WHERE library_id=? AND auto_person_id IS NOT NULL", (library_id,))
-            conn.execute("DELETE FROM people WHERE library_id=?", (library_id,))
+            candidates = conn.execute(
+                """SELECT id FROM people WHERE library_id=?
+                   AND id NOT IN (
+                       SELECT DISTINCT pp.person_id FROM photo_people pp
+                       JOIN photos p ON p.id=pp.photo_id WHERE p.library_id != ?
+                   )
+                   AND id NOT IN (
+                       SELECT DISTINCT f.person_id FROM faces f
+                       JOIN photos p ON p.id=f.photo_id WHERE f.person_id IS NOT NULL AND p.library_id != ?
+                   )
+                   AND id NOT IN (
+                       SELECT DISTINCT auto_person_id FROM taxonomy_nodes
+                       WHERE auto_person_id IS NOT NULL AND library_id != ?
+                   )""",
+                (library_id, library_id, library_id, library_id),
+            ).fetchall()
+            for cand in candidates:
+                pid = int(cand["id"])
+                for r in conn.execute("SELECT ref_path FROM person_refs WHERE person_id=?", (pid,)).fetchall():
+                    if r["ref_path"]:
+                        ref_paths_to_unlink.append(r["ref_path"])
+                conn.execute("DELETE FROM people WHERE id=?", (pid,))
+
+        conn.execute(
+            "UPDATE people SET avatar_face_id=NULL WHERE avatar_face_id IS NOT NULL AND avatar_face_id NOT IN (SELECT id FROM faces)"
+        )
 
         if scope == "all":
             conn.execute("DELETE FROM categories WHERE library_id=?", (library_id,))
@@ -190,6 +216,12 @@ def reset_library(library_id: int, scope: str = "analysis", clear_people: bool =
             if isinstance(settings, dict) and "taxonomy_customized" in settings:
                 settings.pop("taxonomy_customized", None)
                 conn.execute("UPDATE libraries SET settings_json=? WHERE id=?", (db.dumps(settings), library_id))
+
+    if ref_paths_to_unlink:
+        from .people_service import _unlink_owned_ref
+
+        for ref_path in ref_paths_to_unlink:
+            _unlink_owned_ref(ref_path)
 
     if scope == "all":
         seed_categories(library_id)

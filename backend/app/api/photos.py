@@ -252,7 +252,7 @@ def confirm_face(photo_id: int, face_id: int, payload: FaceConfirm):
         person_id = person["id"]
     if not person_id:
         raise HTTPException(400, "Choose a person or provide a new name")
-    assign_faces_to_person([face_id], person_id, add_refs=True)
+    assign_faces_to_person([face_id], person_id, add_refs=True, library_id=photo["library_id"])
     return {"ok": True, "person_id": person_id}
 
 
@@ -270,7 +270,7 @@ def confirm_face_short(face_id: int, payload: FaceConfirm):
         person_id = person["id"]
     if not person_id:
         raise HTTPException(400, "Choose a person or provide a new name")
-    assign_faces_to_person([face_id], person_id, add_refs=True)
+    assign_faces_to_person([face_id], person_id, add_refs=True, library_id=face["library_id"])
     return {"ok": True, "person_id": person_id}
 
 
@@ -290,7 +290,7 @@ def confirm_faces_bulk(payload: FacesConfirm):
         person_id = person["id"]
     if not person_id:
         raise HTTPException(400, "Choose a person or provide a new name")
-    assign_faces_to_person(payload.face_ids, person_id, add_refs=True)
+    assign_faces_to_person(payload.face_ids, person_id, add_refs=True, library_id=face["library_id"])
     return {"ok": True, "person_id": person_id, "faces": len(payload.face_ids)}
 
 

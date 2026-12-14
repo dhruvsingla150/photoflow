@@ -1,0 +1,11 @@
+@import './base.css';
+@import './shell.css';
+@import './components.css';
+@import './welcome.css';
+@import './dashboard.css';
+@import './gallery.css';
+@import './people.css';
+@import './categories.css';
+@import './cleanup.css';
+@import './organize.css';
+@import './settings.css';

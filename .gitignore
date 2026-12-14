@@ -1,0 +1,43 @@
+# Local runtime data, caches, databases, and logs
+data/
+testdata/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.log
+
+# ML model weights and archives
+models/
+*.onnx
+*.pt
+*.pth
+*.safetensors
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# Frontend / Node
+node_modules/
+dist/
+*.tsbuildinfo
+.vite/
+
+# Environment and editor files
+.env
+.env.*
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/

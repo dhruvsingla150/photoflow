@@ -128,6 +128,33 @@ def test_conditions_and_priority_first_match_wins(make_library):
     assert taxonomy.match_photo_ids({"type": "date_range", "start": "2026-11-06", "end": "2026-11-07"}, lib_id) == [p_alice]
 
 
+def test_person_exact_excludes_group_photos_with_unnamed_faces(client, make_library):
+    lib_id, root, _ = make_library("SoloExcludeGroup")
+    taxonomy.seed_taxonomy(lib_id)
+    alice = db.ex("INSERT INTO people (library_id, name, color) VALUES (?,?,?)", (lib_id, "Alice", "#E4572E"))
+    taxonomy.ensure_person_node(lib_id, alice, "Alice")
+
+    p_true_solo = _insert_photo(lib_id, root, "solo.jpg", face_count=1, recognized_count=1, unknown_face_count=0)
+    p_group_with_strangers = _insert_photo(lib_id, root, "group.jpg", face_count=5, recognized_count=1, unknown_face_count=4)
+    db.ex("INSERT INTO photo_people (photo_id, person_id, score, face_count) VALUES (?,?,0.9,1)", (p_true_solo, alice))
+    db.ex("INSERT INTO photo_people (photo_id, person_id, score, face_count) VALUES (?,?,0.9,1)", (p_group_with_strangers, alice))
+
+    solo_node = db.q1("SELECT id FROM taxonomy_nodes WHERE library_id=? AND auto_person_id=?", (lib_id, alice))["id"]
+    other_node = db.q1("SELECT id FROM taxonomy_nodes WHERE library_id=? AND name='Other people'", (lib_id,))
+    assignments = taxonomy.compute_assignment(lib_id)["assignments"]
+
+    assert assignments[p_true_solo] == solo_node
+    assert assignments.get(p_group_with_strangers) != solo_node
+    if other_node:
+        assert assignments.get(p_group_with_strangers) != solo_node
+
+    # Gallery API honors the same exact/solo rule without leaking group shots
+    exact_res = client.get(f"/api/libraries/{lib_id}/photos?person_id={alice}&person_mode=exact").json()
+    assert [item["id"] for item in exact_res["items"]] == [p_true_solo]
+    any_res = client.get(f"/api/libraries/{lib_id}/photos?person_id={alice}&person_mode=any").json()
+    assert {item["id"] for item in any_res["items"]} == {p_true_solo, p_group_with_strangers}
+
+
 def test_subset_reorder_preserves_other_priority_tiers(client, make_library):
     lib_id, _, _ = make_library("Reorder")
     taxonomy.seed_taxonomy(lib_id)

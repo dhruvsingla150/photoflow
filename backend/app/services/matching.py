@@ -17,11 +17,17 @@ def _norm(mat: np.ndarray) -> np.ndarray:
     return mat / np.clip(np.linalg.norm(mat, axis=1, keepdims=True), 1e-8, None)
 
 
-def _person_prototypes(library_id: int, person: dict) -> np.ndarray | None:
-    vectors = []
-    for ref in db.q("SELECT embedding FROM person_refs WHERE person_id=?", (person["id"],)):
+def _person_prototypes(library_id: int, person: dict) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return deduplicated normalized embeddings and an anchor mask (manual refs + confirmed faces)."""
+    raw: list[tuple[np.ndarray, bool]] = []
+    for ref in db.q(
+        "SELECT embedding, is_auto FROM person_refs WHERE person_id=? ORDER BY is_auto ASC, id DESC",
+        (person["id"],),
+    ):
         try:
-            vectors.append(np.frombuffer(ref["embedding"], dtype=np.float32))
+            vec = np.frombuffer(ref["embedding"], dtype=np.float32)
+            if vec.size == DIM:
+                raw.append((vec, not bool(ref["is_auto"])))
         except Exception:
             continue
     confirmed = db.q(
@@ -32,26 +38,63 @@ def _person_prototypes(library_id: int, person: dict) -> np.ndarray | None:
     )
     for row in confirmed:
         try:
-            vectors.append(np.frombuffer(row["embedding"], dtype=np.float32))
+            vec = np.frombuffer(row["embedding"], dtype=np.float32)
+            if vec.size == DIM:
+                raw.append((vec, True))
         except Exception:
             continue
-    if not vectors:
+    if not raw:
         return None
-    mat = np.vstack([v for v in vectors if v.size == DIM])
-    if not mat.size:
-        return None
-    mat = _norm(mat.astype(np.float32))
-    picked = []
-    for vec in mat:
-        if not picked:
-            picked.append(vec)
+    picked: list[np.ndarray] = []
+    anchors: list[bool] = []
+    for vec, is_anchor in raw:
+        norm = float(np.linalg.norm(vec))
+        if norm <= 1e-8:
             continue
-        sims = np.dot(np.stack(picked), vec)
+        unit = (vec / norm).astype(np.float32)
+        if not picked:
+            picked.append(unit)
+            anchors.append(is_anchor)
+            continue
+        sims = np.dot(np.stack(picked), unit)
         if float(sims.max()) < 0.985:
-            picked.append(vec)
+            picked.append(unit)
+            anchors.append(is_anchor)
         if len(picked) >= 250:
             break
-    return _norm(np.stack(picked))
+    if not picked:
+        return None
+    return np.stack(picked), np.array(anchors, dtype=bool)
+
+
+def _person_negative_prototypes(library_id: int, person_id: int, cap: int = 150) -> np.ndarray | None:
+    """Deduplicated normalized embeddings of faces explicitly rejected for this person."""
+    rows = db.q(
+        """SELECT f.embedding FROM face_rejections fr
+           JOIN faces f ON f.id=fr.face_id
+           JOIN photos p ON p.id=f.photo_id
+           WHERE fr.person_id=? AND p.is_missing=0
+           ORDER BY (CASE WHEN p.library_id=? THEN 0 ELSE 1 END), fr.created_at DESC
+           LIMIT 400""",
+        (person_id, library_id),
+    )
+    picked: list[np.ndarray] = []
+    for row in rows:
+        try:
+            vec = np.frombuffer(row["embedding"], dtype=np.float32)
+            if vec.size != DIM:
+                continue
+        except Exception:
+            continue
+        norm = float(np.linalg.norm(vec))
+        if norm <= 1e-8:
+            continue
+        unit = (vec / norm).astype(np.float32)
+        if not picked or float(np.dot(np.stack(picked), unit).max()) < 0.985:
+            picked.append(unit)
+        if len(picked) >= cap:
+            break
+    return np.stack(picked) if picked else None
 
 
 def _topk_mean(sims: np.ndarray, k: int = 3) -> np.ndarray:
@@ -75,11 +118,13 @@ def run_matching(ctx, library_id: int, start: float = 0.0, end: float = 1.0) -> 
     review_band = float(settings.get("review_band", 0.09))
 
     people = db.q("SELECT * FROM people WHERE is_ignored=0 ORDER BY id")
-    protos: list[tuple[dict, np.ndarray]] = []
+    protos: list[tuple[dict, np.ndarray, np.ndarray, np.ndarray | None]] = []
     for person in people:
-        proto = _person_prototypes(library_id, person)
-        if proto is not None:
-            protos.append((person, proto))
+        proto_res = _person_prototypes(library_id, person)
+        if proto_res is not None:
+            proto_mat, anchor_mask = proto_res
+            neg_mat = _person_negative_prototypes(library_id, int(person["id"]))
+            protos.append((person, proto_mat, anchor_mask, neg_mat))
 
     all_faces = db.q(
         """SELECT f.id, f.embedding, f.quality, f.det_score, f.size_px, f.person_id, f.match_status,
@@ -151,25 +196,84 @@ def run_matching(ctx, library_id: int, start: float = 0.0, end: float = 1.0) -> 
         emb_mat = np.zeros((0, DIM), dtype=np.float32)
 
     person_scores: list[np.ndarray] = []
-    for person, proto in protos:
+    for person, proto, anchor_mask, neg_proto in protos:
         sims = emb_mat @ proto.T
-        person_scores.append(_topk_mean(sims, k=3).astype(np.float32))
+        base_score = _topk_mean(sims, k=3).astype(np.float32)
+        if len(emb_mat) and anchor_mask.any():
+            best_anchor = sims[:, anchor_mask].max(axis=1)
+            # Strong single confirmed-anchor hit avoids k=3 dilution when confirming a new angle/lighting.
+            anchor_boost = np.where(best_anchor >= 0.65, 0.90 * best_anchor, base_score).astype(np.float32)
+            p_score = np.maximum(base_score, anchor_boost)
+        else:
+            p_score = base_score
+        if len(emb_mat) and neg_proto is not None:
+            max_rej = (emb_mat @ neg_proto.T).max(axis=1)
+            suppress = (max_rej >= 0.56) & (max_rej >= p_score - 0.01) & (p_score < 0.72)
+            p_score = np.where(suppress, np.float32(-0.5), p_score)
+        person_scores.append(p_score)
+
+    rejected_pairs: set[tuple[int, int]] = set()
+    face_to_cluster: dict[int, int] = {}
+    cluster_confirmed: dict[tuple[int, int], int] = {}
+    cluster_rejected: dict[tuple[int, int], int] = {}
+    if protos and len(eligible_meta):
+        rejected_pairs = {
+            (int(r["face_id"]), int(r["person_id"]))
+            for r in db.q(
+                """SELECT fr.face_id, fr.person_id FROM face_rejections fr
+                   JOIN faces f ON f.id=fr.face_id
+                   JOIN photos p ON p.id=f.photo_id
+                   WHERE p.library_id=?""",
+                (library_id,),
+            )
+        }
+        # Query via clusters.library_id so SQLite uses idx_clusters_lib + PK(cluster_id, face_id).
+        for row in db.q(
+            """SELECT cf.cluster_id, cf.face_id FROM cluster_faces cf
+               JOIN clusters cl ON cl.id=cf.cluster_id WHERE cl.library_id=?""",
+            (library_id,),
+        ):
+            face_to_cluster[int(row["face_id"])] = int(row["cluster_id"])
+        if face_to_cluster:
+            for face in all_faces:
+                fid = int(face["id"])
+                cid = face_to_cluster.get(fid)
+                if cid is None:
+                    continue
+                if face["match_status"] == "confirmed" and face["person_id"] is not None:
+                    key = (cid, int(face["person_id"]))
+                    cluster_confirmed[key] = cluster_confirmed.get(key, 0) + 1
+            for fid, pid in rejected_pairs:
+                cid = face_to_cluster.get(fid)
+                if cid is not None:
+                    key = (cid, pid)
+                    cluster_rejected[key] = cluster_rejected.get(key, 0) + 1
 
     if person_scores:
         score_mat = np.stack(person_scores, axis=1)
+        pid_to_col = {int(p[0]["id"]): col for col, p in enumerate(protos)}
         if protos and len(eligible_meta):
-            rejected_pairs = {
-                (int(r["face_id"]), int(r["person_id"]))
-                for r in db.q(
-                    """SELECT fr.face_id, fr.person_id FROM face_rejections fr
-                       JOIN faces f ON f.id=fr.face_id
-                       JOIN photos p ON p.id=f.photo_id
-                       WHERE p.library_id=?""",
-                    (library_id,),
-                )
-            }
+            if cluster_confirmed or cluster_rejected:
+                for row_idx, face in enumerate(eligible_meta):
+                    cid = face_to_cluster.get(int(face["id"]))
+                    if cid is None:
+                        continue
+                    for pid, col_idx in pid_to_col.items():
+                        cur = float(score_mat[row_idx, col_idx])
+                        if cur < 0:
+                            continue
+                        c_conf = cluster_confirmed.get((cid, pid), 0)
+                        c_rej = cluster_rejected.get((cid, pid), 0)
+                        person_thresh = (
+                            float(protos[col_idx][0]["threshold"])
+                            if protos[col_idx][0]["threshold"] is not None
+                            else global_threshold
+                        )
+                        if c_conf >= 2 and c_rej == 0 and cur >= person_thresh - review_band - 0.04:
+                            score_mat[row_idx, col_idx] = min(0.99, cur + 0.05)
+                        elif c_rej >= 2 and c_conf == 0 and cur < high_conf:
+                            score_mat[row_idx, col_idx] = min(cur, person_thresh - review_band - 0.05)
             if rejected_pairs:
-                pid_to_col = {int(p[0]["id"]): col for col, p in enumerate(protos)}
                 for row_idx, face in enumerate(eligible_meta):
                     fid = int(face["id"])
                     for pid, col_idx in pid_to_col.items():
@@ -224,13 +328,27 @@ def run_matching(ctx, library_id: int, start: float = 0.0, end: float = 1.0) -> 
             stats["unassigned"] += 1
         if status == "unassigned":
             person_id = None
-        updates.append((person_id, score, margin, status, int(face["id"])))
+        old_pid = face["person_id"]
+        old_status = face["match_status"]
+        old_score = face["match_score"]
+        old_margin = face["match_margin"]
+        changed = (
+            person_id != old_pid
+            or status != old_status
+            or old_score is None
+            or abs(score - float(old_score)) > 1e-4
+            or old_margin is None
+            or abs(margin - float(old_margin)) > 1e-4
+        )
+        if changed:
+            updates.append((person_id, score, margin, status, int(face["id"])))
 
     if updates:
         db.ex_many(
             "UPDATE faces SET person_id=?, match_score=?, match_margin=?, match_status=? WHERE id=?",
             updates,
         )
+    stats["updated_faces"] = len(updates)
     db.ex(
         """UPDATE faces SET person_id=NULL, match_score=NULL, match_margin=NULL,
            match_status='unassigned'

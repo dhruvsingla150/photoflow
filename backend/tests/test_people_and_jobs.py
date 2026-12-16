@@ -348,3 +348,105 @@ def test_person_priority_ordering_across_people_albums_review_and_clusters(clien
         json={"source_id": vip["id"], "target_id": crowd["id"]},
     ).json()
     assert merged["priority"] == 100
+
+
+def test_active_learning_review_feedback_anchor_negatives_clusters_and_rescore(client, make_library, make_image):
+    lib_id, root, _ = make_library("ActiveFeedback")
+    front_base = _unit_vec(200)
+    vecs_front = [_unit_vec(201 + i, base=front_base, noise=0.05) for i in range(3)]
+    angle_vec = _unit_vec(301)
+    lookalike_vec = _unit_vec(302)
+
+    def _mix(a: np.ndarray, b: np.ndarray, w_b: float) -> np.ndarray:
+        v = (1.0 - w_b) * a + w_b * b
+        return (v / np.linalg.norm(v)).astype(np.float32)
+
+    person = people_service.create_person(lib_id, "Priya")
+    for idx, fv in enumerate(vecs_front):
+        ref_path = REF_DIR / str(person["id"]) / f"front_{idx}.jpg"
+        make_image(ref_path, size=(64, 64))
+        db.ex(
+            "INSERT INTO person_refs (person_id, ref_path, embedding, is_auto, quality) VALUES (?,?,?,0,0.95)",
+            (person["id"], str(ref_path), fv.tobytes()),
+        )
+
+    def _add_face(name: str, emb: np.ndarray) -> int:
+        p = make_image(root / name)
+        pid = db.ex(
+            "INSERT INTO photos (library_id, path, rel_path, filename, ext, size, mtime) VALUES (?,?,?,?,?,?,?)",
+            (lib_id, str(p), name, name, ".jpg", 100, 1.0),
+        )
+        crop = FACE_DIR / str(pid) / "f0.jpg"
+        make_image(crop, size=(64, 64))
+        return db.ex(
+            """INSERT INTO faces (photo_id, x1, y1, x2, y2, det_score, quality, size_px, embedding, crop_path)
+               VALUES (?,0,0,100,100,0.95,0.90,100,?,?)""",
+            (pid, emb.tobytes(), str(crop)),
+        )
+
+    # 1. Two new-angle faces (score ~0.35 against front refs -> review; confirm 1 boosts sibling via anchor >=0.65)
+    f_angle_confirmed = _add_face("angle_confirm.jpg", _mix(angle_vec, front_base, 0.27))
+    f_angle_sibling = _add_face("angle_sibling.jpg", _mix(angle_vec, front_base, 0.25))
+
+    # 2. Two lookalike faces (score ~0.37 against front refs -> review; reject 1 suppresses sibling lookalike)
+    look_base = _mix(lookalike_vec, front_base, 0.28)
+    f_look_rejected = _add_face("look_reject.jpg", look_base)
+    f_look_sibling = _add_face("look_sibling.jpg", _mix(look_base, vecs_front[1], 0.03))
+
+    # 3. Cluster sibling propagation test: cluster of 3 borderline faces (~0.39 -> review), confirm 2 -> 3rd gets +0.05 boost (>= 0.42 auto)
+    cluster_base = _mix(_unit_vec(303), front_base, 0.29)
+    f_cl_1 = _add_face("cl1.jpg", _mix(cluster_base, front_base, 0.01))
+    f_cl_2 = _add_face("cl2.jpg", _mix(cluster_base, front_base, 0.02))
+    f_cl_3 = _add_face("cl3.jpg", _mix(cluster_base, front_base, 0.015))
+    cid = db.ex(
+        "INSERT INTO clusters (library_id, size, centroid, status) VALUES (?,?,?, 'unreviewed')",
+        (lib_id, 3, cluster_base.tobytes()),
+    )
+    for fid in (f_cl_1, f_cl_2, f_cl_3):
+        db.ex("INSERT INTO cluster_faces (cluster_id, face_id) VALUES (?,?)", (cid, fid))
+
+    ctx = JobContext(
+        db.ex(
+            "INSERT INTO jobs (library_id, kind, status, meta_json, created_at) VALUES (?,?,?,?,?)",
+            (lib_id, "match", "running", "{}", "2026-12-16T00:00:00+00:00"),
+        ),
+        lib_id,
+    )
+    matching.run_matching(ctx, lib_id)
+
+    # Confirm 1 new-angle face without adding extra refs (testing confirmed-anchor boost against k=3 dilution)
+    db.ex(
+        "UPDATE faces SET person_id=?, match_status='confirmed', is_confirmed=1, match_score=1.0 WHERE id=?",
+        (person["id"], f_angle_confirmed),
+    )
+    # Reject 1 lookalike face -> acts as negative prototype for sibling lookalike
+    people_service.reject_faces(lib_id, [f_look_rejected], rematch=False)
+    # Confirm 2 cluster members -> triggers cluster +0.05 boost for 3rd sibling
+    db.ex(
+        "UPDATE faces SET person_id=?, match_status='confirmed', is_confirmed=1, match_score=1.0 WHERE id IN (?,?)",
+        (person["id"], f_cl_1, f_cl_2),
+    )
+
+    # Rescore via API endpoint
+    res = client.post(f"/api/libraries/{lib_id}/faces/rescore")
+    assert res.status_code == 200
+    payload = res.json()
+    assert payload["ok"] is True
+    assert payload["updated_faces"] >= 2
+
+    # Confirmed-anchor boost promoted the single-angle sibling to auto
+    r_angle = db.q1("SELECT person_id, match_status FROM faces WHERE id=?", (f_angle_sibling,))
+    assert r_angle["person_id"] == person["id"] and r_angle["match_status"] == "auto"
+
+    # Negative prototype suppressed the lookalike sibling out of review -> unassigned
+    r_look = db.q1("SELECT person_id, match_status FROM faces WHERE id=?", (f_look_sibling,))
+    assert r_look["person_id"] is None and r_look["match_status"] == "unassigned"
+
+    # Cluster propagation boosted the 3rd cluster sibling over 0.42 -> auto
+    r_cl3 = db.q1("SELECT person_id, match_status FROM faces WHERE id=?", (f_cl_3,))
+    assert r_cl3["person_id"] == person["id"] and r_cl3["match_status"] == "auto"
+
+    # Second immediate rescore performs delta-only DB updates (0 unchanged rows written)
+    res2 = client.post(f"/api/libraries/{lib_id}/faces/rescore")
+    assert res2.status_code == 200
+    assert res2.json()["updated_faces"] == 0

@@ -245,3 +245,43 @@ def mark_interrupted_jobs() -> int:
             (now_iso(), row["id"]),
         )
     return len(rows)
+
+
+class _SyncMatchContext:
+    """Minimal JobContext-compatible shim for fast synchronous rescore passes."""
+
+    def set_band(self, start: float, end: float) -> None:
+        pass
+
+    def stage(self, name: str, message: str = "", progress: float | None = None, total: int = 0) -> None:
+        pass
+
+    def set_total(self, total: int) -> None:
+        pass
+
+    def progress(self, done: int, total: int, message: str | None = None, fraction: float | None = None) -> None:
+        pass
+
+    def overall(self, fraction: float, message: str | None = None) -> None:
+        pass
+
+    def message(self, message: str) -> None:
+        pass
+
+    def check_cancel(self) -> None:
+        pass
+
+
+def run_sync_match(library_id: int) -> dict:
+    """Run run_matching serially on the job executor and return its summary stats."""
+    active = active_job(library_id)
+    if active and active["kind"] != "match":
+        raise RuntimeError(f"Another job ({active['kind']}) is running; wait for it to finish first.")
+
+    def _task() -> dict:
+        from .matching import run_matching
+
+        return run_matching(_SyncMatchContext(), library_id, 0.0, 1.0)
+
+    future = _executor.submit(_task)
+    return future.result(timeout=30.0)

@@ -181,6 +181,11 @@ def test_past_mode_uses_lightweight_scan_lazy_thumbs_and_duplicates_backfill(
     thumbs_after = set(config.THUMB_DIR.rglob("*.jpg")) if config.THUMB_DIR.exists() else set()
     assert thumbs_after == thumbs_before
 
+    # Constellation still advertises loadable thumbnail endpoints during lightweight Past mode
+    const_resp = client.get(f"/api/libraries/{lib_id}/constellation").json()
+    assert len(const_resp["items"]) == 2
+    assert all(item["thumb"] for item in const_resp["items"])
+
     # Viewing a thumbnail or preview lazily computes sha256 and caches the image
     first_id = rows[0]["id"]
     preview_resp = client.get(f"/api/media/photo/{first_id}/preview")

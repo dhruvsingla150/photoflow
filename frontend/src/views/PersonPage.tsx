@@ -10,6 +10,7 @@ import {
   GitMerge,
   ImagePlus,
   Pencil,
+  RefreshCw,
   RotateCcw,
   ScanFace,
   Sparkles,
@@ -279,6 +280,21 @@ export function PersonPage() {
     onError: (error) => toast.error('Could not dismiss face', (error as Error).message),
   })
 
+  const rescoreReview = useMutation({
+    mutationFn: () =>
+      api.post<{ promoted: number; review_cleared: number; review_remaining: number }>(
+        `/api/libraries/${libraryId}/faces/rescore`,
+      ),
+    onSuccess: (res) => {
+      invalidate()
+      toast.success(
+        'Feedback applied',
+        `${res.promoted} auto-matched · ${res.review_cleared} cleared from review · ${res.review_remaining} left`,
+      )
+    },
+    onError: (error) => toast.error('Could not re-score queue', (error as Error).message),
+  })
+
   const remove = useMutation({
     mutationFn: () => api.delete(`/api/people/${personId}?library_id=${libraryId}`),
     onSuccess: () => {
@@ -415,7 +431,19 @@ export function PersonPage() {
                   <h2>In review ({formatNumber(reviewTotal)})</h2>
                   <p>{plural(reviewTotal, 'borderline face')} for {person.name} — confirm to include in their folder, or reject to clear.</p>
                 </div>
-                <Link className="text-link" to={`/l/${libraryId}/people`}>Full review queue</Link>
+                <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn btn--soft btn--small"
+                    disabled={rescoreReview.isPending}
+                    onClick={() => rescoreReview.mutate()}
+                    title="Re-run matching with your Yes/No feedback so confident shots auto-confirm and lookalikes clear"
+                  >
+                    {rescoreReview.isPending ? <Spinner size={13} /> : <RefreshCw size={13} />}
+                    Re-score with feedback
+                  </button>
+                  <Link className="text-link" to={`/l/${libraryId}/people`}>Full review queue</Link>
+                </div>
               </div>
               {reviewQuery.isLoading ? (
                 <Spinner label={`Loading ${person.name}'s review photos…`} />
@@ -493,7 +521,14 @@ export function PersonPage() {
                 <p>{plural(person.photo_count, 'photo')} matched so far.</p>
               </div>
               {photos.length ? (
-                <Link className="text-link" to={`/l/${libraryId}/photos?person_id=${person.id}`}>View all</Link>
+                <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
+                  <Link className="text-link" to={`/l/${libraryId}/photos?person_id=${person.id}&person_mode=exact`}>
+                    Solo only
+                  </Link>
+                  <Link className="text-link" to={`/l/${libraryId}/photos?person_id=${person.id}`}>
+                    View all
+                  </Link>
+                </div>
               ) : null}
             </div>
             {photosQuery.isLoading ? (

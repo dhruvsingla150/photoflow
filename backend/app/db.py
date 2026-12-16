@@ -146,6 +146,7 @@ CREATE TABLE IF NOT EXISTS cluster_faces (
     face_id INTEGER NOT NULL REFERENCES faces(id) ON DELETE CASCADE,
     PRIMARY KEY (cluster_id, face_id)
 );
+CREATE INDEX IF NOT EXISTS idx_cluster_faces_face ON cluster_faces(face_id);
 
 CREATE TABLE IF NOT EXISTS categories (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

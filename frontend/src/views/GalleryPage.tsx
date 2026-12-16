@@ -169,6 +169,7 @@ export function GalleryPage() {
       return {
         person_id: nextPersonId || null,
         person_ids: null,
+        person_mode: nextPersonId ? (prev.get('person_mode') ?? null) : null,
         album: nextPersonId && bucketConflict ? null : (currentAlbum || null),
       }
     })
@@ -200,7 +201,7 @@ export function GalleryPage() {
 
   const semanticInfo = photosQuery.data?.pages[0]?.semantic_search
   const description = selectedPeople.length
-    ? `${photosQuery.data?.pages[0]?.total ? plural(total, 'photo') : 'Photos'} featuring ${selectedPeople.map((person) => person.name).join(' and ')}${personMode === 'all' ? ' together' : ''}.`
+    ? `${photosQuery.data?.pages[0]?.total ? plural(total, 'photo') : 'Photos'} ${personMode === 'exact' ? 'with only ' : 'featuring '}${selectedPeople.map((person) => person.name).join(' and ')}${personMode === 'exact' ? ' (no other faces)' : personMode === 'all' ? ' together' : ''}.`
     : selectedCategory
       ? selectedCategory.prompts[0] ?? `Photos that feel like ${selectedCategory.name.toLowerCase()}.`
       : album === 'favorites'
@@ -236,7 +237,7 @@ export function GalleryPage() {
                 Moment
               </span>
             ) : selectedPeople.length ? (
-              <><Users size={13} /> {personMode === 'all' ? 'Together' : 'Person'}</>
+              <><Users size={13} /> {personMode === 'exact' ? 'Solo only' : personMode === 'all' ? 'Together' : 'Person'}</>
             ) : album === 'favorites' ? (
               <><Heart size={13} /> Favorites</>
             ) : album === 'review' ? (
@@ -387,9 +388,41 @@ export function GalleryPage() {
       {selectedPeople.length ? (
         <div className="active-filter">
           <span>
-            <Users size={14} /> Showing {personMode === 'all' ? 'photos with everyone' : 'photos with anyone'} selected
+            <Users size={14} />{' '}
+            {personMode === 'exact'
+              ? 'Solo shots only — no other faces in frame'
+              : personMode === 'all'
+                ? 'Showing photos with everyone selected'
+                : 'Showing all photos featuring this person (including group shots)'}
           </span>
-          <button type="button" onClick={() => setFilter({ person_id: null, person_ids: null })}><X size={13} /> Clear people</button>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+            <button
+              type="button"
+              className={cx('filter-pill', personMode === 'any' && 'is-active')}
+              onClick={() => setFilter({ person_mode: 'any' })}
+            >
+              With anyone
+            </button>
+            {selectedPeople.length > 1 ? (
+              <button
+                type="button"
+                className={cx('filter-pill', personMode === 'all' && 'is-active')}
+                onClick={() => setFilter({ person_mode: 'all' })}
+              >
+                Together
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className={cx('filter-pill', personMode === 'exact' && 'is-active')}
+              onClick={() => setFilter({ person_mode: 'exact' })}
+            >
+              Solo only
+            </button>
+            <button type="button" onClick={() => setFilter({ person_id: null, person_ids: null, person_mode: null })}>
+              <X size={13} /> Clear
+            </button>
+          </div>
         </div>
       ) : null}
 

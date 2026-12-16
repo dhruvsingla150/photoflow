@@ -261,6 +261,7 @@ export function DashboardPage() {
           onOpenPhoto={openOrbitPhoto}
           onNavigateDestination={(href) => navigate(href)}
           jobKind={job ? job.kind : null}
+          jobStage={job ? job.stage : null}
           jobLabel={job ? `${Math.round((job.progress || 0) * 100)}% ${stageLabel(job.stage).toLowerCase()}` : null}
         />
 

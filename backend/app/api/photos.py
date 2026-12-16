@@ -15,6 +15,7 @@ from ..services.people_service import (
     assign_faces_to_person,
     create_person,
     reject_faces,
+    rescore_library_feedback,
 )
 from ..services import semantics
 from .helpers import cache_file, face_item, get_library, get_photo, photo_detail, photo_items
@@ -74,6 +75,8 @@ def _build_filters(library_id: int, params: dict) -> tuple[str, list]:
             clauses.append(
                 f"(SELECT COUNT(*) FROM photo_people pp WHERE pp.photo_id=p.id)=?"
             )
+            values.append(len(ids))
+            clauses.append("COALESCE(p.unknown_face_count, 0)=0 AND COALESCE(p.face_count, 0)<=?")
             values.append(len(ids))
         else:
             marks = ",".join("?" for _ in ids)
@@ -270,7 +273,13 @@ def confirm_face_short(face_id: int, payload: FaceConfirm):
         person_id = person["id"]
     if not person_id:
         raise HTTPException(400, "Choose a person or provide a new name")
-    assign_faces_to_person([face_id], person_id, add_refs=True, library_id=face["library_id"])
+    assign_faces_to_person(
+        [face_id],
+        person_id,
+        add_refs=True,
+        library_id=face["library_id"],
+        all_libraries=False,
+    )
     return {"ok": True, "person_id": person_id}
 
 
@@ -290,7 +299,13 @@ def confirm_faces_bulk(payload: FacesConfirm):
         person_id = person["id"]
     if not person_id:
         raise HTTPException(400, "Choose a person or provide a new name")
-    assign_faces_to_person(payload.face_ids, person_id, add_refs=True, library_id=face["library_id"])
+    assign_faces_to_person(
+        payload.face_ids,
+        person_id,
+        add_refs=True,
+        library_id=face["library_id"],
+        all_libraries=False,
+    )
     return {"ok": True, "person_id": person_id, "faces": len(payload.face_ids)}
 
 
@@ -304,8 +319,17 @@ def reject_faces_bulk(payload: FaceReject):
     )
     if not face:
         raise HTTPException(404, "Face not found")
-    reject_faces(face["library_id"], payload.face_ids)
+    reject_faces(face["library_id"], payload.face_ids, rematch=True)
     return {"ok": True, "faces": len(payload.face_ids)}
+
+
+@router.post("/libraries/{library_id}/faces/rescore")
+def rescore_library_faces(library_id: int):
+    get_library(library_id)
+    try:
+        return rescore_library_feedback(library_id)
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @router.get("/libraries/{library_id}/faces/review")

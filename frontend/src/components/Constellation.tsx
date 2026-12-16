@@ -66,8 +66,8 @@ interface FlightTile {
 const SPHERE_TILES_MAX = 520
 const SPHERE_TILES_EMPTY = 280
 const FIB_PERM_STRIDE = 223 // coprime to 520 so progressive fill covers the whole sphere evenly
-const MAX_DISTINCT_TEXTURES = 220
-const MAX_CONCURRENT_IMAGE_LOADS = 16
+const MAX_DISTINCT_TEXTURES = 320
+const MAX_CONCURRENT_IMAGE_LOADS = 6
 const CELLS_PER_FOLDER = 10
 const SETTLE_HOLD_SECONDS = 0.18
 
@@ -222,6 +222,7 @@ export function Constellation({
   onOpenPhoto,
   onNavigateDestination,
   jobKind,
+  jobStage,
   jobLabel,
 }: {
   items: ConstellationItem[]
@@ -235,6 +236,7 @@ export function Constellation({
   onOpenPhoto?: (photoId: number) => void
   onNavigateDestination?: (href: string) => void
   jobKind?: string | null
+  jobStage?: string | null
   jobLabel?: string | null
 }) {
   const { resolved } = useTheme()
@@ -267,7 +269,11 @@ export function Constellation({
   const pausedRef = useRef(paused)
   const hoveredDestRef = useRef<string | null>(hoveredDest)
   const themeRef = useRef(isDark)
-  const jobOrganizingRef = useRef(jobKind === 'organize')
+  const isSortingJob =
+    jobKind === 'organize' ||
+    jobKind === 'match' ||
+    (jobKind === 'analyze' && Boolean(jobStage) && jobStage !== 'scan' && jobStage !== 'duplicates')
+  const jobSortingRef = useRef(isSortingJob)
   const reducedRef = useRef(false)
   const dragStateRef = useRef({
     active: false,
@@ -291,7 +297,7 @@ export function Constellation({
   pausedRef.current = paused
   hoveredDestRef.current = hoveredDest
   themeRef.current = isDark
-  jobOrganizingRef.current = jobKind === 'organize'
+  jobSortingRef.current = isSortingJob
 
   const onLandTileRef = useRef<(destKey: string, slotIndex: number, photoId: number, updateSlot: boolean) => void>(() => {})
   onLandTileRef.current = (destKey: string, slotIndex: number, photoId: number, updateSlot: boolean) => {
@@ -493,6 +499,7 @@ export function Constellation({
         }
         img.onerror = () => {
           inFlight--
+          queuedIds.delete(item.id)
           pumpQueue()
         }
         img.src = `/api/media/photo/${item.id}/thumb/128`
@@ -602,11 +609,30 @@ export function Constellation({
         tilesByPhotoId.set(nextItem.id, list)
       }
 
+      let activeLoadedOrQueued = 0
+      const activeIds = new Set<number>()
       for (const it of nextItems) {
-        if (loadQueue.length >= MAX_DISTINCT_TEXTURES) break
-        if (!it.thumb || queuedIds.has(it.id)) continue
+        activeIds.add(it.id)
+        if (loadedImages.has(it.id) || queuedIds.has(it.id)) {
+          activeLoadedOrQueued++
+        }
+      }
+      if (textureCache.size > MAX_DISTINCT_TEXTURES + 80) {
+        for (const [pid, tex] of textureCache.entries()) {
+          if (activeIds.has(pid)) continue
+          tex.dispose()
+          textureCache.delete(pid)
+          loadedImages.delete(pid)
+          queuedIds.delete(pid)
+          if (textureCache.size <= MAX_DISTINCT_TEXTURES) break
+        }
+      }
+      for (const it of nextItems) {
+        if (activeLoadedOrQueued >= MAX_DISTINCT_TEXTURES) break
+        if (loadedImages.has(it.id) || queuedIds.has(it.id)) continue
         queuedIds.add(it.id)
         loadQueue.push(it)
+        activeLoadedOrQueued++
       }
       pumpQueue()
     }
@@ -731,6 +757,7 @@ export function Constellation({
     let prevNow = performance.now()
     let elapsed = 0
     let dispatchTimer = 0.12
+    let flightDestCursor = 0
 
     const worldPos = new THREE.Vector3()
     const tmpProj = new THREE.Vector3()
@@ -863,14 +890,19 @@ export function Constellation({
 
       renderer.render(scene, camera)
 
-      // Photos only fly from the globe into destination folders while an Organize run is actively filing them
-      if (motionActive && jobOrganizingRef.current && hasPhotos && loadedImages.size > 0 && flights.length < 6) {
+      // Fly photos from the globe into destination buckets while sorting, matching, or organizing
+      if (motionActive && jobSortingRef.current && hasPhotos && loadedImages.size > 0 && flights.length < 6) {
         dispatchTimer -= rawDt
         if (dispatchTimer <= 0) {
           const populated = destinationsRef.current.filter((d) => d.count > 0)
           if (populated.length) {
-            const picked = populated[nextFlightKey % populated.length]
-            if (picked) spawnQueuedFlight(picked.key)
+            for (let attempt = 0; attempt < populated.length; attempt++) {
+              const picked = populated[(flightDestCursor + attempt) % populated.length]
+              if (picked && spawnQueuedFlight(picked.key)) {
+                flightDestCursor = (flightDestCursor + attempt + 1) % populated.length
+                break
+              }
+            }
           }
           dispatchTimer = 0.28
         }
@@ -1165,9 +1197,7 @@ export function Constellation({
             top: Math.max(hoveredParticle.y - 54, 12),
           }}
         >
-          {hoveredParticle.item.thumb ? (
-            <img src={`/api/media/photo/${hoveredParticle.item.id}/thumb/128`} alt="" />
-          ) : null}
+          <img src={`/api/media/photo/${hoveredParticle.item.id}/thumb/128`} alt="" />
           <div>
             <strong>{hoveredParticle.item.filename ?? `Photo #${hoveredParticle.item.id}`}</strong>
             <span>

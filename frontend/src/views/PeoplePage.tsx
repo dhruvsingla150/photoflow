@@ -7,6 +7,7 @@ import {
   ArrowUpDown,
   ArrowUpToLine,
   Check,
+  RefreshCw,
   ScanFace,
   Sparkles,
   Star,
@@ -142,6 +143,23 @@ export function PeoplePage() {
     onError: (error) => toast.error('Could not update priority', (error as Error).message),
   })
 
+  const rescoreReview = useMutation({
+    mutationFn: () =>
+      api.post<{ promoted: number; review_cleared: number; review_remaining: number; updated_faces: number }>(
+        `/api/libraries/${libraryId}/faces/rescore`,
+      ),
+    onSuccess: (res) => {
+      invalidatePeople()
+      queryClient.invalidateQueries({ queryKey: ['photos'] })
+      queryClient.invalidateQueries({ queryKey: ['constellation'] })
+      toast.success(
+        'Feedback applied to queue',
+        `${res.promoted} auto-matched · ${res.review_cleared} cleared from review · ${res.review_remaining} left`,
+      )
+    },
+    onError: (error) => toast.error('Could not re-score queue', (error as Error).message),
+  })
+
   const prioritizedPeople = people.filter((p) => (p.priority ?? 0) > 0)
 
   const commitPriorityList = (nextOrdered: Person[], clearedIds: number[] = []) => {
@@ -217,6 +235,17 @@ export function PeoplePage() {
         description="People profiles and references are shared across all your folders — name someone once and PhotoFlow recognizes them everywhere."
         actions={
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            {tab === 'review' ? (
+              <button
+                type="button"
+                className="btn btn--soft"
+                disabled={rescoreReview.isPending}
+                onClick={() => rescoreReview.mutate()}
+              >
+                {rescoreReview.isPending ? <Spinner size={15} /> : <RefreshCw size={15} />}
+                Re-score with feedback
+              </button>
+            ) : null}
             {tab === 'people' && people.length > 0 ? (
               <button
                 type="button"

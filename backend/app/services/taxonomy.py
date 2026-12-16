@@ -79,12 +79,18 @@ def condition_sql(cond: dict) -> tuple[str, list]:
     if kind == "person_exact":
         ids = [int(x) for x in (cond.get("person_ids") or [])]
         if not ids:
-            return "NOT EXISTS (SELECT 1 FROM photo_people pp WHERE pp.photo_id=p.id)", []
+            return (
+                "NOT EXISTS (SELECT 1 FROM photo_people pp WHERE pp.photo_id=p.id) "
+                "AND COALESCE(p.face_count,0)=0 AND COALESCE(p.body_count,0)=0",
+                [],
+            )
         marks, params = _in_clause(ids, int)
         return (
             f"(SELECT COUNT(*) FROM photo_people pp WHERE pp.photo_id=p.id AND pp.person_id IN ({marks})) = ? AND "
-            f"(SELECT COUNT(*) FROM photo_people pp WHERE pp.photo_id=p.id) = ?",
-            params + [len(ids), len(ids)],
+            f"(SELECT COUNT(*) FROM photo_people pp WHERE pp.photo_id=p.id) = ? AND "
+            f"COALESCE(p.unknown_face_count, 0) = 0 AND "
+            f"COALESCE(p.face_count, 0) <= ?",
+            params + [len(ids), len(ids), len(ids)],
         )
     if kind == "person_count":
         lo = int(cond.get("min") or 0)

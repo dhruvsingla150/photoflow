@@ -223,14 +223,15 @@ def get_albums(library_id: int) -> dict:
 
 def _build_constellation(library_id: int, max_items: int = 900) -> tuple[list[dict], list[dict]]:
     total = db.scalar("SELECT COUNT(*) FROM photos WHERE library_id=? AND is_missing=0", (library_id,), default=0)
+    order_sql = "ORDER BY (recognized_count > 0) DESC, (thumb_128 IS NOT NULL) DESC, id ASC"
     if total <= max_items:
         rows = db.q(
-            "SELECT id, thumb_128, filename FROM photos WHERE library_id=? AND is_missing=0 ORDER BY id DESC",
+            f"SELECT id, thumb_128, filename FROM photos WHERE library_id=? AND is_missing=0 {order_sql}",
             (library_id,),
         )
     else:
         rows = db.q(
-            "SELECT id, thumb_128, filename FROM photos WHERE library_id=? AND is_missing=0 ORDER BY id DESC LIMIT ?",
+            f"SELECT id, thumb_128, filename FROM photos WHERE library_id=? AND is_missing=0 {order_sql} LIMIT ?",
             (library_id, max_items),
         )
     ids = [r["id"] for r in rows]
@@ -304,7 +305,7 @@ def _build_constellation(library_id: int, max_items: int = 900) -> tuple[list[di
             kind = "other"
         out.append({
             "id": pid,
-            "thumb": row["thumb_128"],
+            "thumb": row["thumb_128"] or f"/api/media/photo/{pid}/thumb/128",
             "filename": row["filename"],
             "color": color,
             "kind": kind,

@@ -544,6 +544,8 @@ def assign_faces_to_person(
     person_id: int,
     add_refs: bool = True,
     library_id: int | None = None,
+    all_libraries: bool | None = None,
+    rematch: bool = True,
 ) -> int:
     if not face_ids:
         return 0
@@ -573,7 +575,8 @@ def assign_faces_to_person(
     for lid in affected_libs:
         rebuild_photo_people(lid)
     primary_lib = library_id if library_id is not None else (affected_libs[0] if affected_libs else None)
-    schedule_rematch(primary_lib, all_libraries=add_refs)
+    if rematch:
+        schedule_rematch(primary_lib, all_libraries=(add_refs if all_libraries is None else all_libraries))
     return len(face_ids)
 
 
@@ -634,7 +637,7 @@ def confirm_faces(library_id: int, face_ids: list[int], person_id: int) -> int:
     return assign_faces_to_person(face_ids, person_id, add_refs=True)
 
 
-def reject_faces(library_id: int, face_ids: list[int]) -> None:
+def reject_faces(library_id: int, face_ids: list[int], rematch: bool = False) -> None:
     if not face_ids:
         return
     placeholders = ",".join("?" for _ in face_ids)
@@ -663,6 +666,41 @@ def reject_faces(library_id: int, face_ids: list[int]) -> None:
             without_person,
         )
     rebuild_photo_people(library_id)
+    if rematch and with_person:
+        schedule_rematch(library_id, all_libraries=False)
+
+
+def _status_counts(library_id: int) -> dict[str, int]:
+    counts = {"auto": 0, "review": 0, "confirmed": 0, "rejected": 0, "unassigned": 0}
+    for row in db.q(
+        """SELECT f.match_status, COUNT(*) AS n FROM faces f
+           JOIN photos p ON p.id=f.photo_id
+           WHERE p.library_id=? AND p.is_missing=0
+           GROUP BY f.match_status""",
+        (library_id,),
+    ):
+        status = row["match_status"]
+        if status in counts:
+            counts[status] = int(row["n"])
+    return counts
+
+
+def rescore_library_feedback(library_id: int) -> dict:
+    """Re-run active-library matching synchronously with confirmed/rejected feedback."""
+    from . import jobs
+
+    before = _status_counts(library_id)
+    match_stats = jobs.run_sync_match(library_id)
+    after = _status_counts(library_id)
+    return {
+        "ok": True,
+        "before": before,
+        "after": after,
+        "promoted": max(0, after["auto"] - before["auto"]),
+        "review_cleared": max(0, before["review"] - after["review"]),
+        "review_remaining": after["review"],
+        "updated_faces": int(match_stats.get("updated_faces", 0)),
+    }
 
 
 def face_review(library_id: int, limit: int = 200) -> list[dict]:

@@ -291,6 +291,10 @@ def move_rejected_duplicates(ctx, library_id: int, meta: dict | None = None) -> 
     ctx.set_total(len(rows))
     ctx.stage("cleanup", f"Moving {len(rows):,} duplicate candidates", 0)
     batch_id = create_batch(library_id, "duplicates", len(rows), {"group_ids": group_ids})
+    log.info(
+        "Duplicate cleanup batch %s starting (library=#%d, candidates=%d, dest=%s)",
+        batch_id, library_id, len(rows), cleanup_root,
+    )
     done = 0
     for row in rows:
         ctx.check_cancel()

@@ -305,7 +305,7 @@ def _build_constellation(library_id: int, max_items: int = 900) -> tuple[list[di
             kind = "other"
         out.append({
             "id": pid,
-            "thumb": row["thumb_128"] or f"/api/media/photo/{pid}/thumb/128",
+            "thumb": f"/api/media/photo/{pid}/thumb/128",
             "filename": row["filename"],
             "color": color,
             "kind": kind,

@@ -189,11 +189,12 @@ def scan_library(ctx, library_id: int, lightweight: bool = False) -> dict:
     t0 = time.monotonic()
     ctx.stage("scan", "Walking folders", 0, 1)
     log.info(
-        "Scanning library #%d (root=%s, subdirs=%s, max_photos=%s)",
+        "Scanning library #%d (root=%s, subdirs=%s, max_photos=%s, lightweight=%s)",
         library_id,
         root,
         include_subdirs or "all",
         max_photos or "unlimited",
+        lightweight,
     )
     all_images, ignored = _walk_images(root, include_subdirs=include_subdirs)
     discovered_total = len(all_images)
@@ -252,6 +253,7 @@ def scan_library(ctx, library_id: int, lightweight: bool = False) -> dict:
         to_process.append(path)
 
     if skipped_unchanged:
+        log.info("Library #%d skipped %d unchanged image(s); %d queued to process", library_id, skipped_unchanged, len(to_process))
         ctx.progress(processed, total, f"Skipped {skipped_unchanged:,} unchanged · Indexing {processed:,}/{total:,}")
 
     stop_event = threading.Event()
@@ -264,6 +266,7 @@ def scan_library(ctx, library_id: int, lightweight: bool = False) -> dict:
         pending_commits = 0
         commit_interval = 250 if lightweight else 100
         scan_label = "Discovering files" if lightweight else "Indexing photos"
+        last_log = time.monotonic()
         try:
             for fut in as_completed(futures):
                 ctx.check_cancel()
@@ -305,6 +308,13 @@ def scan_library(ctx, library_id: int, lightweight: bool = False) -> dict:
                     error_count += 1
                     log.warning("Indexing error for %s: %s", res["path"], res.get("error"))
                 ctx.progress(processed, total, f"{scan_label} · {processed:,}/{total:,}")
+                now = time.monotonic()
+                if (processed % 500 == 0 or now - last_log >= 20.0) and processed < total:
+                    last_log = now
+                    log.info(
+                        "Scan progress for library #%d: %d/%d (new=%d, updated=%d, errors=%d)",
+                        library_id, processed, total, new_count, updated_count, error_count,
+                    )
             if pending_commits:
                 conn.commit()
         except BaseException:

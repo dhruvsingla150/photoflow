@@ -1,6 +1,7 @@
 """Duplicate cleanup endpoints."""
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
@@ -14,6 +15,7 @@ from .helpers import get_library, photo_items
 from .libraries import _library_summary
 
 router = APIRouter(prefix="/api", tags=["duplicates"])
+log = logging.getLogger("photoflow.api.duplicates")
 
 
 @router.get("/libraries/{library_id}/duplicates")
@@ -78,6 +80,7 @@ def patch_group(group_id: int, payload: DuplicateGroupPatch):
         "UPDATE duplicate_groups SET recommended_photo_id=?, bytes_saved=? WHERE id=?",
         (keep["id"], saved, group_id),
     )
+    log.info("Duplicate group #%d keeper updated -> photo #%d (recoverable=%.2f MB)", group_id, keep["id"], saved / (1024 * 1024))
     return {"ok": True, "recommended_photo_id": keep["id"], "bytes_saved": saved}
 
 
@@ -91,6 +94,7 @@ def ignore_group(group_id: int):
         (group_id,),
     )
     db.ex("UPDATE duplicate_groups SET status='ignored' WHERE id=?", (group_id,))
+    log.info("Ignored duplicate group #%d (library=#%d)", group_id, group["library_id"])
     return {"ok": True}
 
 
@@ -147,6 +151,10 @@ def scan_folder_duplicates(payload: DuplicateFolderScanRequest):
         created = True
 
     job, already_running = _queue_duplicates_job(lib["id"])
+    log.info(
+        "Duplicate folder scan for %s -> library #%d (created=%s, job=#%d, already_running=%s)",
+        folder, lib["id"], created, job["id"], already_running,
+    )
     return {
         "library": _library_summary(lib),
         "job": job,

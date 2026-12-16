@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 from .. import db
+from ..logging_setup import summarize_for_log
 
 log = logging.getLogger("photoflow.jobs")
 
@@ -107,7 +108,13 @@ def create_job(library_id: int | None, kind: str, meta: dict | None = None) -> d
             (library_id, kind, "queued", db.dumps(meta), now_iso()),
         )
         job = db.q1("SELECT * FROM jobs WHERE id=?", (job_id,))
-    log.info("Job #%d queued (kind=%s, library_id=%s, meta=%s)", job_id, kind, library_id, meta)
+    log.info(
+        "Job #%d queued (kind=%s, library_id=%s, meta=%s)",
+        job_id,
+        kind,
+        library_id,
+        summarize_for_log(meta),
+    )
     _executor.submit(_run_job, job_id)
     return job
 
@@ -132,7 +139,13 @@ def _run_job(job_id: int) -> None:
     ctx = JobContext(job_id, job["library_id"])
     meta = db.loads(job["meta_json"], {}) or {}
     t0 = time.monotonic()
-    log.info("Job #%d started (kind=%s, library_id=%s, meta=%s)", job_id, job["kind"], job["library_id"], meta)
+    log.info(
+        "Job #%d started (kind=%s, library_id=%s, meta=%s)",
+        job_id,
+        job["kind"],
+        job["library_id"],
+        summarize_for_log(meta),
+    )
     try:
         from . import pipeline
 
@@ -149,7 +162,7 @@ def _run_job(job_id: int) -> None:
             time.monotonic() - t0,
             job["kind"],
             job["library_id"],
-            result,
+            summarize_for_log(result),
         )
     except JobCancelled:
         db.ex("UPDATE jobs SET status='cancelled', finished_at=? WHERE id=?", (now_iso(), job_id))
@@ -191,18 +204,22 @@ def _run_job(job_id: int) -> None:
 
 
 def request_cancel(job_id: int) -> bool:
-    job = db.q1("SELECT status FROM jobs WHERE id=?", (job_id,))
+    job = db.q1("SELECT status, kind, library_id FROM jobs WHERE id=?", (job_id,))
     if not job or job["status"] in TERMINAL:
         return False
     db.ex("UPDATE jobs SET cancel_requested=1 WHERE id=?", (job_id,))
+    log.info("Cancel requested for job #%d (kind=%s, library_id=%s)", job_id, job["kind"], job["library_id"])
     return True
 
 
 def cancel_library_jobs(library_id: int) -> None:
-    db.ex(
+    cur = db.connect().execute(
         "UPDATE jobs SET cancel_requested=1 WHERE library_id=? AND status IN ('queued','running')",
         (library_id,),
     )
+    db.connect().commit()
+    if cur.rowcount:
+        log.info("Cancel requested for %d active job(s) in library #%d", cur.rowcount, library_id)
 
 
 def wait_for_library_idle(library_id: int, timeout: float = 4.0) -> bool:
@@ -283,5 +300,9 @@ def run_sync_match(library_id: int) -> dict:
 
         return run_matching(_SyncMatchContext(), library_id, 0.0, 1.0)
 
+    log.info("Synchronous rematch started for library #%d", library_id)
+    t0 = time.monotonic()
     future = _executor.submit(_task)
-    return future.result(timeout=30.0)
+    stats = future.result(timeout=30.0)
+    log.info("Synchronous rematch finished for library #%d in %.2fs (%s)", library_id, time.monotonic() - t0, summarize_for_log(stats))
+    return stats

@@ -73,6 +73,7 @@ def create_category(library_id: int, data: dict) -> dict:
         apply_categories(library_id, [cat_id])
     except Exception as exc:
         log.warning("could not embed/apply new category %s: %s", cat_id, exc)
+    log.info("Created category #%d '%s' in library #%d (%d prompt(s))", cat_id, name, library_id, len(prompts))
     return get_category(cat_id)
 
 
@@ -110,11 +111,13 @@ def update_category(category_id: int, data: dict) -> dict:
             apply_categories(cat["library_id"], [category_id])
         else:
             db.ex("DELETE FROM photo_tags WHERE category_id=?", (category_id,))
+        log.info("Updated category #%d (library=#%d, fields=%s)", category_id, cat["library_id"], list(fields.keys()))
     return get_category(category_id)
 
 
 def delete_category(category_id: int) -> None:
     db.ex("DELETE FROM categories WHERE id=?", (category_id,))
+    log.info("Deleted category #%d", category_id)
 
 
 def category_photos(category_id: int, limit: int = 60) -> list[int]:

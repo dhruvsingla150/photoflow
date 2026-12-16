@@ -244,6 +244,7 @@ def set_people_priorities(items: list[dict], library_id: int | None = None) -> l
                     "UPDATE people SET priority=?, updated_at=datetime('now') WHERE id=?",
                     (prio, pid),
                 )
+        log.info("Updated priority weights for %d person(s) (library=%s)", len(items), library_id)
     if library_id is not None:
         return list_people(library_id)
     return None
@@ -319,6 +320,7 @@ def update_person(person_id: int, fields: dict, library_id: int | None = None) -
         )
         if library_id is not None:
             ensure_person_node(library_id, person_id, updates["name"])
+    log.info("Updated person #%d (fields=%s, library=%s)", person_id, list(updates.keys()), library_id)
     return get_person(person_id, library_id=library_id)
 
 
@@ -348,6 +350,7 @@ def delete_person(person_id: int, library_id: int | None = None) -> None:
     for lid in affected_libs:
         rebuild_photo_people(lid)
     schedule_rematch(library_id, all_libraries=True)
+    log.info("Deleted person #%d '%s' (affected_libs=%s)", person_id, person["name"], affected_libs)
 
 
 def merge_people(source_id: int, target_id: int, library_id: int | None = None) -> dict:
@@ -532,6 +535,7 @@ def remove_reference(person_id: int, ref_id: int, library_id: int | None = None)
     db.ex("DELETE FROM person_refs WHERE id=?", (ref_id,))
     _unlink_owned_ref(ref["ref_path"])
     schedule_rematch(library_id, all_libraries=True)
+    log.info("Removed reference #%d from person #%d", ref_id, person_id)
     return {"ok": True}
 
 
@@ -570,13 +574,18 @@ def assign_faces_to_person(
             match_score=1.0 WHERE id IN ({placeholders})""",
         [person_id] + face_ids,
     )
+    added_refs = 0
     if add_refs:
-        _add_refs_from_cluster(person_id, face_ids, limit=5)
+        added_refs = _add_refs_from_cluster(person_id, face_ids, limit=5)
     for lid in affected_libs:
         rebuild_photo_people(lid)
     primary_lib = library_id if library_id is not None else (affected_libs[0] if affected_libs else None)
     if rematch:
         schedule_rematch(primary_lib, all_libraries=(add_refs if all_libraries is None else all_libraries))
+    log.info(
+        "Confirmed %d face(s) -> person #%d '%s' (added_refs=%d, library=%s, rematch=%s)",
+        len(face_ids), person_id, person["name"], added_refs, primary_lib, rematch,
+    )
     return len(face_ids)
 
 
@@ -631,6 +640,7 @@ def ignore_clusters(library_id: int, cluster_ids: list[int]) -> None:
     placeholders = ",".join("?" for _ in cluster_ids)
     db.ex(f"UPDATE clusters SET status='ignored' WHERE id IN ({placeholders})", cluster_ids)
     schedule_rematch(library_id)
+    log.info("Ignored %d cluster(s) in library #%d", len(cluster_ids), library_id)
 
 
 def confirm_faces(library_id: int, face_ids: list[int], person_id: int) -> int:
@@ -668,6 +678,10 @@ def reject_faces(library_id: int, face_ids: list[int], rematch: bool = False) ->
     rebuild_photo_people(library_id)
     if rematch and with_person:
         schedule_rematch(library_id, all_libraries=False)
+    log.info(
+        "Rejected %d face(s) in library #%d (negative_feedback=%d, marked_rejected=%d, rematch=%s)",
+        len(face_ids), library_id, len(with_person), len(without_person), bool(rematch and with_person),
+    )
 
 
 def _status_counts(library_id: int) -> dict[str, int]:
@@ -692,14 +706,28 @@ def rescore_library_feedback(library_id: int) -> dict:
     before = _status_counts(library_id)
     match_stats = jobs.run_sync_match(library_id)
     after = _status_counts(library_id)
+    promoted = max(0, after["auto"] - before["auto"])
+    review_cleared = max(0, before["review"] - after["review"])
+    updated_faces = int(match_stats.get("updated_faces", 0))
+    log.info(
+        "Rescore with feedback for library #%d: auto %d->%d (+%d), review %d->%d (cleared=%d), updated=%d",
+        library_id,
+        before["auto"],
+        after["auto"],
+        promoted,
+        before["review"],
+        after["review"],
+        review_cleared,
+        updated_faces,
+    )
     return {
         "ok": True,
         "before": before,
         "after": after,
-        "promoted": max(0, after["auto"] - before["auto"]),
-        "review_cleared": max(0, before["review"] - after["review"]),
+        "promoted": promoted,
+        "review_cleared": review_cleared,
         "review_remaining": after["review"],
-        "updated_faces": int(match_stats.get("updated_faces", 0)),
+        "updated_faces": updated_faces,
     }
 
 

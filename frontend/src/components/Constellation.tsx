@@ -66,8 +66,8 @@ interface FlightTile {
 const SPHERE_TILES_MAX = 520
 const SPHERE_TILES_EMPTY = 280
 const FIB_PERM_STRIDE = 223 // coprime to 520 so progressive fill covers the whole sphere evenly
-const MAX_DISTINCT_TEXTURES = 320
-const MAX_CONCURRENT_IMAGE_LOADS = 6
+const MAX_DISTINCT_TEXTURES = 560
+const MAX_CONCURRENT_IMAGE_LOADS = 8
 const CELLS_PER_FOLDER = 10
 const SETTLE_HOLD_SECONDS = 0.18
 
@@ -453,6 +453,7 @@ export function Constellation({
     const textureCache = new Map<number, THREE.CanvasTexture>()
     const tilesByPhotoId = new Map<number, THREE.MeshBasicMaterial[]>()
     const queuedIds = new Set<number>()
+    const failedIds = new Set<number>()
     const loadQueue: ConstellationItem[] = []
     let queueCursor = 0
     let inFlight = 0
@@ -500,6 +501,8 @@ export function Constellation({
         img.onerror = () => {
           inFlight--
           queuedIds.delete(item.id)
+          failedIds.add(item.id)
+          syncData()
           pumpQueue()
         }
         img.src = `/api/media/photo/${item.id}/thumb/128`
@@ -512,10 +515,10 @@ export function Constellation({
     for (let i = 0; i < SPHERE_TILES_MAX; i++) {
       const fibIdx = (i * FIB_PERM_STRIDE) % SPHERE_TILES_MAX
       const shellMix = (fibIdx * 0.6180339887) % 1
-      const radius = 1.84 + shellMix * (outerRadius - 1.84)
+      const radius = 2.06 + shellMix * (outerRadius - 2.06)
       const basePos = buildFibonacciPoint(fibIdx, SPHERE_TILES_MAX, radius)
-      basePos.x += (((fibIdx * 17) % 13) / 13 - 0.5) * 0.06
-      basePos.y += (((fibIdx * 23) % 13) / 13 - 0.5) * 0.06
+      basePos.x += (((fibIdx * 17) % 13) / 13 - 0.5) * 0.05
+      basePos.y += (((fibIdx * 23) % 13) / 13 - 0.5) * 0.05
 
       const mat = new THREE.MeshBasicMaterial({
         map: emptyPlaceholderTex,
@@ -535,7 +538,7 @@ export function Constellation({
         item: null,
         destKey: null,
         basePos,
-        baseScale: 0.088 + (i % 5) * 0.006,
+        baseScale: 0.100 + (i % 5) * 0.007,
         rollOffset: rollSign * (((i * 29) % 100) / 100) * 0.22,
         phaseOffset: (i * 0.37) % (Math.PI * 2),
         enterProgress: 1,
@@ -556,8 +559,10 @@ export function Constellation({
     const syncData = () => {
       if (disposed) return
       const nextItems = itemsRef.current
+      const nonFailed = nextItems.filter((it) => !failedIds.has(it.id))
+      const validItems = nonFailed.length ? nonFailed : nextItems
       const nextDests = destinationsRef.current
-      hasPhotos = nextItems.length > 0
+      hasPhotos = validItems.length > 0
       tilesByPhotoId.clear()
 
       if (!hasPhotos) {
@@ -577,9 +582,9 @@ export function Constellation({
         return
       }
 
-      const activeTarget = nextItems.length >= 90
+      const activeTarget = validItems.length >= 90
         ? SPHERE_TILES_MAX
-        : Math.min(SPHERE_TILES_MAX, Math.max(12, nextItems.length * 6))
+        : Math.min(SPHERE_TILES_MAX, Math.max(12, validItems.length * 6))
 
       for (let i = 0; i < SPHERE_TILES_MAX; i++) {
         const st = sphereTiles[i]
@@ -590,7 +595,7 @@ export function Constellation({
           st.mesh.visible = false
           continue
         }
-        const nextItem = nextItems[i % nextItems.length]
+        const nextItem = validItems[i % validItems.length]
         const prevId = st.item?.id ?? null
         st.active = true
         st.mesh.visible = true
@@ -611,7 +616,7 @@ export function Constellation({
 
       let activeLoadedOrQueued = 0
       const activeIds = new Set<number>()
-      for (const it of nextItems) {
+      for (const it of validItems) {
         activeIds.add(it.id)
         if (loadedImages.has(it.id) || queuedIds.has(it.id)) {
           activeLoadedOrQueued++
@@ -627,7 +632,7 @@ export function Constellation({
           if (textureCache.size <= MAX_DISTINCT_TEXTURES) break
         }
       }
-      for (const it of nextItems) {
+      for (const it of validItems) {
         if (activeLoadedOrQueued >= MAX_DISTINCT_TEXTURES) break
         if (loadedImages.has(it.id) || queuedIds.has(it.id)) continue
         queuedIds.add(it.id)

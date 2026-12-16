@@ -131,3 +131,73 @@ def test_configure_logging_idempotent_and_plain_file(tmp_path):
     assert "debug visibility check 42" in text
     assert "structured info message" in text
     assert "\033[" not in text
+
+
+def test_summarize_for_log_compacts_large_lists_and_blobs():
+    from app.logging_setup import summarize_for_log
+
+    huge = list(range(8696, 15802))
+    summary = summarize_for_log(
+        {
+            "batch_id": "be8b8a6e2cc84c7d",
+            "moved": 352,
+            "unmatched": huge,
+            "blob": b"0" * 512,
+            "long_text": "x" * 500,
+        }
+    )
+    assert summary["batch_id"] == "be8b8a6e2cc84c7d"
+    assert summary["moved"] == 352
+    assert isinstance(summary["unmatched"], str)
+    assert "8696" in summary["unmatched"]
+    assert "15801" not in summary["unmatched"]
+    assert "7,106 total" in summary["unmatched"]
+    assert summary["blob"] == "<bytes len=512>"
+    assert "500 chars" in summary["long_text"]
+
+
+def test_organize_move_files_returns_int_unmatched_and_system_logs_endpoint(client, make_library, make_image, tmp_path):
+    from app import db
+    from app.services import taxonomy
+    from app.services.jobs import JobContext
+
+    lib_id, root, _out = make_library("LogSummary")
+    # Without matching rules, photos remain unmatched (int count, not raw ID list).
+    db.ex("DELETE FROM taxonomy_nodes WHERE library_id=?", (lib_id,))
+    f1 = make_image(root / "solo.jpg", color=(255, 0, 0))
+    f2 = make_image(root / "unmatched.jpg", color=(0, 255, 0))
+    db.ex(
+        """INSERT INTO photos (library_id, path, rel_path, filename, ext, size, mtime, face_count, body_count, recognized_count, faces_analyzed, bodies_analyzed)
+           VALUES (?,?,?,?,?,?,?,0,0,0,1,1)""",
+        (lib_id, str(f1), "solo.jpg", "solo.jpg", ".jpg", f1.stat().st_size, 1.0),
+    )
+    db.ex(
+        """INSERT INTO photos (library_id, path, rel_path, filename, ext, size, mtime, face_count, body_count, recognized_count, faces_analyzed, bodies_analyzed)
+           VALUES (?,?,?,?,?,?,?,1,0,0,0,0)""",
+        (lib_id, str(f2), "unmatched.jpg", "unmatched.jpg", ".jpg", f2.stat().st_size, 1.0),
+    )
+
+    jid = db.ex(
+        "INSERT INTO jobs (library_id, kind, status, meta_json, created_at) VALUES (?,?,?,?,?)",
+        (lib_id, "organize", "running", "{}", "2026-12-16T00:00:00+00:00"),
+    )
+    res = taxonomy.move_files(JobContext(jid, lib_id), lib_id, {"include_duplicates": False})
+    assert isinstance(res["unmatched"], int)
+    assert res["unmatched"] == 2
+    assert res["moved"] == 0
+
+    log_path = tmp_path / "app.log"
+    configure_logging(level_name="INFO", log_file=log_path)
+    sys_resp = client.get("/api/system")
+    assert sys_resp.status_code == 200
+    assert sys_resp.json()["log_path"] == str(log_path.resolve())
+
+    # Trigger an HTTP mutation + 404 to confirm middleware logs cleanly without error
+    assert client.post(f"/api/libraries/{lib_id}/people", json={"name": "Aria"}).status_code == 200
+    assert client.get("/api/photos/999999").status_code == 404
+
+    logs_resp = client.get("/api/system/logs?lines=50")
+    assert logs_resp.status_code == 200
+    joined = "\n".join(logs_resp.json()["lines"])
+    assert "/api/libraries/" in joined and "/people" in joined
+    assert "/api/photos/999999 -> 404" in joined

@@ -9,6 +9,7 @@ from fastapi import APIRouter
 
 from .. import db
 from ..config import CACHE_DIR, DATA_DIR, DB_PATH, MODELS_DIR
+from ..logging_setup import get_log_status, read_log_tail
 
 router = APIRouter(prefix="/api", tags=["system"])
 VERSION = "1.0.0"
@@ -37,6 +38,7 @@ def system_info():
         gpu = None
     disk = shutil.disk_usage(str(DATA_DIR))
     antelope = (MODELS_DIR / "antelopev2" / "scrfd_10g_bnkps.onnx").exists()
+    log_info = get_log_status()
     return {
         "version": VERSION,
         "platform": platform.platform(),
@@ -53,6 +55,14 @@ def system_info():
         "data_dir": str(DATA_DIR),
         "cache_dir": str(CACHE_DIR),
         "db_path": str(DB_PATH),
+        "log_path": log_info["log_path"],
+        "log_level": log_info["log_level"],
+        "log_size_bytes": log_info["size_bytes"],
         "disk": {"total": disk.total, "used": disk.used, "free": disk.free},
         "themes": ["light", "dark"],
     }
+
+
+@router.get("/system/logs")
+def system_logs(lines: int = 200):
+    return {**get_log_status(), **read_log_tail(lines=lines)}

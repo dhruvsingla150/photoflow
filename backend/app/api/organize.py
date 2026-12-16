@@ -1,6 +1,7 @@
 """Taxonomy editor, organize preview, moves and undo endpoints."""
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
@@ -18,6 +19,7 @@ from ..services.albums import get_albums
 from .helpers import get_library, photo_items
 
 router = APIRouter(prefix="/api", tags=["organize"])
+log = logging.getLogger("photoflow.api.organize")
 
 
 def _rule_person_sets(library_id: int) -> set[tuple[int, ...]]:
@@ -139,6 +141,7 @@ def create_node(library_id: int, payload: TaxonomyNodeCreate):
         ),
     )
     nodes = db.q("SELECT * FROM taxonomy_nodes WHERE library_id=?", (library_id,))
+    log.info("Created taxonomy node #%d '%s' (library=#%d, parent=%s, enabled=%s)", node_id, name, library_id, payload.parent_id, payload.enabled)
     return {"node": next(n for n in nodes if n["id"] == node_id)}
 
 
@@ -188,6 +191,7 @@ def patch_node(node_id: int, payload: TaxonomyNodePatch):
     if fields:
         assignments = ", ".join(f"{k}=?" for k in fields)
         db.ex(f"UPDATE taxonomy_nodes SET {assignments} WHERE id=?", list(fields.values()) + [node_id])
+        log.info("Updated taxonomy node #%d (library=#%d, fields=%s)", node_id, node["library_id"], list(fields.keys()))
     return db.q1("SELECT * FROM taxonomy_nodes WHERE id=?", (node_id,))
 
 
@@ -204,6 +208,7 @@ def delete_node(node_id: int):
     with db.tx() as conn:
         conn.execute("UPDATE libraries SET settings_json=? WHERE id=?", (db.dumps(settings), node["library_id"]))
         conn.execute("DELETE FROM taxonomy_nodes WHERE id=?", (node_id,))
+    log.info("Deleted taxonomy node #%d '%s' (library=#%d)", node_id, node["name"], node["library_id"])
     return {"ok": True}
 
 
@@ -305,6 +310,10 @@ def organize(library_id: int, payload: OrganizeRequest):
         raise HTTPException(400, "All matching photos are already inside their target folders")
     job = jobs.create_job(
         library_id, "organize", {"include_duplicates": payload.include_duplicates}
+    )
+    log.info(
+        "Queued organize job #%d for library #%d (planned=%d, already_in_place=%d, include_duplicates=%s)",
+        job["id"], library_id, pending, int(result.get("already_in_place", 0)), payload.include_duplicates,
     )
     return {
         "job": job,

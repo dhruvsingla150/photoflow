@@ -44,7 +44,7 @@ export function DashboardPage() {
     queryKey: ['constellation', libraryId],
     queryFn: () =>
       api.get<{ items: ConstellationItem[]; folders?: OrbitFolder[] }>(
-        `/api/libraries/${libraryId}/constellation?max_items=400`,
+        `/api/libraries/${libraryId}/constellation?max_items=520`,
       ),
   })
   const recentQuery = useQuery({

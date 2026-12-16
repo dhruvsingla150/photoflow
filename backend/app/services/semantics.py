@@ -260,6 +260,7 @@ def run_semantics(ctx, library_id: int, start: float = 0.0, end: float = 1.0) ->
     batch_size = CLIP_BATCH_SIZE
     processed = 0
     done_count = 0
+    last_log = time.monotonic()
     for offset in range(0, len(rows), batch_size):
         ctx.check_cancel()
         batch = rows[offset:offset + batch_size]
@@ -305,6 +306,10 @@ def run_semantics(ctx, library_id: int, start: float = 0.0, end: float = 1.0) ->
                 processed += 1
                 img.close()
         ctx.progress(processed, total, f"Understanding photos · {processed:,}/{total:,}")
+        now = time.monotonic()
+        if (processed % 250 == 0 or now - last_log >= 20.0) and processed < total:
+            last_log = now
+            log.info("Semantic pass progress for library #%d: %d/%d (embedded=%d)", library_id, processed, total, done_count)
     ctx.progress(total, total, "Tagging categories")
     counts = apply_categories(library_id)
     log.info(
@@ -381,6 +386,7 @@ def rank_photo_embeddings(
         for i in np.nonzero(scores >= threshold)[0]
     ]
     ranked.sort(key=lambda item: (-item["score"], item["id"]))
+    log.debug("Semantic query %r (min_score=%.2f) matched %d/%d photo(s)", query, threshold, len(ranked), len(valid_rows))
     return ranked, len(valid_rows)
 
 

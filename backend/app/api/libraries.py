@@ -1,6 +1,7 @@
 """Library, filesystem picker and dashboard endpoints."""
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from ..services.semantics import seed_categories
 from .helpers import get_library
 
 router = APIRouter(prefix="/api", tags=["libraries"])
+log = logging.getLogger("photoflow.api.libraries")
 
 ALLOWED_SETTING_KEYS = set(DEFAULT_SETTINGS.keys())
 
@@ -74,6 +76,15 @@ def create_library(payload: LibraryCreate):
     )
     seed_categories(lib_id)
     taxonomy.seed_taxonomy(lib_id)
+    log.info(
+        "Created library #%d '%s' (root=%s, output=%s, mode=%s, analyze=%s)",
+        lib_id,
+        name,
+        root,
+        output,
+        settings.get("analysis_mode"),
+        payload.analyze,
+    )
     job = None
     if payload.analyze:
         initial_mode = "past" if settings.get("analysis_mode") == "past" else "full"
@@ -148,6 +159,7 @@ def update_library(library_id: int, payload: LibraryPatch):
             f"UPDATE libraries SET {assignments}, updated_at=datetime('now') WHERE id=?",
             list(fields.values()) + [library_id],
         )
+        log.info("Updated library #%d (fields=%s, root_changed=%s)", library_id, list(fields.keys()), root_changed)
     return library_detail(library_id)
 
 
@@ -176,6 +188,7 @@ def delete_library(library_id: int):
     db.ex(
         "UPDATE people SET avatar_face_id=NULL WHERE avatar_face_id IS NOT NULL AND avatar_face_id NOT IN (SELECT id FROM faces)"
     )
+    log.info("Deleted library #%d '%s' (root=%s)", library_id, lib["name"], lib["root_path"])
     return {"ok": True, "removed": lib["name"], "files_untouched": True}
 
 
@@ -187,6 +200,7 @@ def analyze_library(library_id: int, payload: AnalyzeRequest):
         raise HTTPException(400, "Unknown analyze mode")
     active = jobs.active_job(library_id)
     if active and active["kind"] != "match":
+        log.info("Analyze request ignored for library #%d (mode=%s): job #%d (%s) already active", library_id, mode, active["id"], active["kind"])
         return {"job": active, "already_running": True}
     job = jobs.create_job(library_id, "analyze", {"mode": mode})
     return {"job": job, "already_running": False}

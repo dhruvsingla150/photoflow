@@ -176,6 +176,7 @@ def run_faces(
     stop_event = threading.Event()
     conn = db.connect()
     pending_commits = 0
+    last_log = time.monotonic()
 
     try:
         for row, img, scale, decode_err in _iter_prefetched_faces(rows, analyzed_sha, max_side, stop_event):
@@ -248,6 +249,14 @@ def run_faces(
                 pending_commits = 0
             if processed % 10 == 0 or processed == total:
                 ctx.progress(processed, total, f"Detecting faces · {processed:,}/{total:,} · {detected:,} faces")
+            now = time.monotonic()
+            if (processed % 250 == 0 or now - last_log >= 20.0) and processed < total:
+                last_log = now
+                rate = processed / max(0.01, now - t0)
+                log.info(
+                    "Face pass progress for library #%d: %d/%d (%.1f img/s, detected=%d, copied=%d, errors=%d)",
+                    library_id, processed, total, rate, detected, copied, failures,
+                )
         if pending_commits:
             conn.commit()
     except BaseException:
@@ -310,6 +319,7 @@ def run_bodies(ctx, library_id: int, start: float = 0.0, end: float = 1.0) -> di
     ):
         known.setdefault(r["sha256"], (r["body_count"], r["id"]))
     processed = bodies = 0
+    last_log = time.monotonic()
     for row in rows:
         ctx.check_cancel()
         processed += 1
@@ -337,6 +347,10 @@ def run_bodies(ctx, library_id: int, start: float = 0.0, end: float = 1.0) -> di
         bodies += body_count
         if processed % 10 == 0 or processed == total:
             ctx.progress(processed, total, f"Detecting bodies · {processed:,}/{total:,}")
+        now = time.monotonic()
+        if (processed % 250 == 0 or now - last_log >= 20.0) and processed < total:
+            last_log = now
+            log.info("Body pass progress for library #%d: %d/%d (bodies=%d)", library_id, processed, total, bodies)
     ctx.progress(total, total, f"Body pass done · {bodies:,} bodies")
     log.info("Body pass complete for library #%d in %.2fs: photos=%d, bodies=%d", library_id, time.monotonic() - t0, total, bodies)
     return {"photos": total, "bodies": bodies}

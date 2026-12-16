@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 import logging
+import time
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -17,6 +18,64 @@ from .services import jobs, taxonomy
 
 LOG_PATH = configure_logging()
 log = logging.getLogger("photoflow")
+http_log = logging.getLogger("photoflow.http")
+
+_QUIET_GET_PREFIXES = ("/api/health", "/api/media/", "/api/jobs/")
+_QUIET_GET_SUFFIXES = ("/jobs", "/stats", "/constellation")
+
+
+class RequestLoggingMiddleware:
+    """Zero-buffer ASGI middleware logging mutations, slow reads, and API errors."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        method = scope.get("method", "GET")
+        path = scope.get("path", "")
+        if not path.startswith("/api/"):
+            await self.app(scope, receive, send)
+            return
+
+        query_bytes = scope.get("query_string") or b""
+        query = query_bytes.decode("utf-8", "replace")
+        target = f"{path}?{query[:120]}" if query else path
+        t0 = time.monotonic()
+        status_code = 500
+
+        async def _send(message):
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = int(message.get("status", 500))
+            await send(message)
+
+        try:
+            await self.app(scope, receive, _send)
+        except Exception:
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            http_log.exception("%s %s -> EXCEPTION (%.1fms)", method, target, elapsed_ms)
+            raise
+
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        is_quiet_get = method == "GET" and (
+            path.startswith(_QUIET_GET_PREFIXES) or path.endswith(_QUIET_GET_SUFFIXES)
+        )
+        if status_code >= 500:
+            http_log.error("%s %s -> %d (%.1fms)", method, target, status_code, elapsed_ms)
+        elif status_code >= 400:
+            http_log.warning("%s %s -> %d (%.1fms)", method, target, status_code, elapsed_ms)
+        elif elapsed_ms >= 350.0 and not path.endswith("/events"):
+            http_log.info("SLOW %s %s -> %d (%.1fms)", method, target, status_code, elapsed_ms)
+        elif method != "GET":
+            http_log.info("%s %s -> %d (%.1fms)", method, target, status_code, elapsed_ms)
+        elif not is_quiet_get:
+            http_log.debug("%s %s -> %d (%.1fms)", method, target, status_code, elapsed_ms)
+        else:
+            http_log.debug("%s %s -> %d (%.1fms)", method, target, status_code, elapsed_ms)
 
 
 @asynccontextmanager
@@ -32,6 +91,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="PhotoFlow", version="1.0.0", lifespan=lifespan)
+app.add_middleware(RequestLoggingMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],

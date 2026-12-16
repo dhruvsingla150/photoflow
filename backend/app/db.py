@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -9,6 +10,7 @@ from typing import Any, Iterable
 
 from .config import DB_PATH
 
+log = logging.getLogger("photoflow.db")
 _local = threading.local()
 _init_lock = threading.Lock()
 _initialized = False
@@ -467,13 +469,15 @@ def init_db() -> None:
         conn.commit()
         migrated = _migrate_shared_people(conn)
         _initialized = True
+        log.debug("Database initialized (path=%s, shared_people_migrated=%s)", DB_PATH, migrated)
         if migrated:
+            log.info("Migrated legacy per-library people into global shared profiles")
             try:
                 from .services.taxonomy import sync_shared_person_nodes
 
                 sync_shared_person_nodes()
-            except Exception:
-                pass
+            except Exception as exc:
+                log.warning("Failed syncing shared person taxonomy nodes after migration: %s", exc)
 
 
 def q(sql: str, params: Iterable[Any] = ()) -> list[dict]:

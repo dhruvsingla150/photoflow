@@ -1,6 +1,7 @@
 """Photo gallery, details and media endpoints."""
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
@@ -21,6 +22,7 @@ from ..services import semantics
 from .helpers import cache_file, face_item, get_library, get_photo, photo_detail, photo_items
 
 router = APIRouter(prefix="/api", tags=["photos"])
+log = logging.getLogger("photoflow.api.photos")
 
 SORTS = {
     "taken_desc": "p.taken_at DESC, p.id DESC",
@@ -232,7 +234,9 @@ def photo(photo_id: int):
 def patch_photo(photo_id: int, payload: PhotoPatch):
     photo = get_photo(photo_id)
     if payload.is_favorite is not None:
-        db.ex("UPDATE photos SET is_favorite=? WHERE id=?", (1 if payload.is_favorite else 0, photo_id))
+        fav = 1 if payload.is_favorite else 0
+        db.ex("UPDATE photos SET is_favorite=? WHERE id=?", (fav, photo_id))
+        log.info("Photo #%d favorite=%s", photo_id, bool(fav))
     if payload.reject_person_id:
         faces_to_reject = db.q(
             "SELECT id FROM faces WHERE photo_id=? AND person_id=? AND match_status!='rejected'",
@@ -377,14 +381,20 @@ def photo_thumb(photo_id: int, size: int):
     if path is None:
         source = Path(photo["path"])
         if not source.exists():
+            log.warning("Thumb requested for missing source photo #%d (%s)", photo_id, source)
             raise HTTPException(404, "Thumbnail unavailable")
-        sha = photo["sha256"] or sha256_file(source)
-        cache = generate_cache_images(source, sha)
-        db.ex(
-            "UPDATE photos SET sha256=?, thumb_512=?, thumb_128=?, sharpness=?, brightness=?, phash=? WHERE id=?",
-            (sha, cache["thumb_512"], cache["thumb_128"], cache["sharpness"], cache["brightness"], cache["phash"], photo_id),
-        )
-        path = cache_file(cache["thumb_512" if size == 512 else "thumb_128"])
+        try:
+            sha = photo["sha256"] or sha256_file(source)
+            cache = generate_cache_images(source, sha)
+            db.ex(
+                "UPDATE photos SET sha256=?, thumb_512=?, thumb_128=?, sharpness=?, brightness=?, phash=? WHERE id=?",
+                (sha, cache["thumb_512"], cache["thumb_128"], cache["sharpness"], cache["brightness"], cache["phash"], photo_id),
+            )
+            log.debug("Generated lazy %dpx thumb for photo #%d", size, photo_id)
+            path = cache_file(cache["thumb_512" if size == 512 else "thumb_128"])
+        except Exception as exc:
+            log.warning("Failed generating lazy %dpx thumb for photo #%d (%s): %s", size, photo_id, source, exc)
+            raise HTTPException(404, "Thumbnail unavailable")
     if path is None:
         raise HTTPException(404, "Thumbnail unavailable")
     return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=31536000, immutable"})
@@ -397,19 +407,22 @@ def photo_preview(photo_id: int):
     if preview is None:
         source = Path(photo["path"])
         if not source.exists():
+            log.warning("Preview requested for missing source photo #%d (%s)", photo_id, source)
             raise HTTPException(404, "File missing")
         sha = photo["sha256"] or sha256_file(source)
         try:
             preview = ensure_preview(source, sha)
+            log.debug("Generated lazy preview for photo #%d", photo_id)
         except Exception as exc:
+            log.warning("Could not generate preview for photo #%d (%s): %s", photo_id, source, exc)
             raise HTTPException(500, f"Could not generate preview: {exc}")
         try:
             db.ex(
                 "UPDATE photos SET sha256=?, preview=? WHERE id=?",
                 (sha, str(preview.relative_to(CACHE_DIR)), photo_id),
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("Failed saving preview cache path for photo #%d: %s", photo_id, exc)
     return FileResponse(preview, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=31536000, immutable"})
 
 

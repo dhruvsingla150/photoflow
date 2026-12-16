@@ -510,12 +510,26 @@ def move_files(ctx, library_id: int, meta: dict | None = None) -> dict:
     nodes = {n["id"]: n for n in db.q("SELECT * FROM taxonomy_nodes WHERE library_id=?", (library_id,))}
     assignments = result["move_assignments"]
     already_in_place = int(result.get("already_in_place", 0))
+    unmatched = result["unmatched"]
+    unmatched_count = len(unmatched) if isinstance(unmatched, list) else int(unmatched or 0)
     total = len(assignments)
     ctx.set_total(total)
     ctx.stage("organize", f"Moving {total:,} photos into folders", 0)
     batch_id = create_batch(library_id, "organize", total, {"include_duplicates": include_duplicates})
+    log.info(
+        "Organize batch %s starting (library=#%d, to_move=%d, in_place=%d, unmatched=%d, include_duplicates=%s, output=%s)",
+        batch_id,
+        library_id,
+        total,
+        already_in_place,
+        unmatched_count,
+        include_duplicates,
+        output_root,
+    )
     processed = 0
     moved = 0
+    missing_sources = 0
+    move_failures = 0
     for photo_id, node_id in assignments.items():
         ctx.check_cancel()
         processed += 1
@@ -524,6 +538,7 @@ def move_files(ctx, library_id: int, meta: dict | None = None) -> dict:
             continue
         src = Path(photo["path"])
         if not src.exists():
+            missing_sources += 1
             db.ex("UPDATE photos SET is_missing=1 WHERE id=?", (photo_id,))
             continue
         node = nodes.get(node_id)
@@ -541,18 +556,22 @@ def move_files(ctx, library_id: int, meta: dict | None = None) -> dict:
             update_photo_path(photo_id, final_path, Path(lib["root_path"]))
             moved += 1
         except Exception as exc:
+            move_failures += 1
             log.error("move failed for %s: %s", src, exc)
         if processed % 10 == 0 or processed == total:
             ctx.progress(processed, total, f"Organizing · {processed:,}/{total:,}")
+        if total > 250 and processed % 250 == 0 and processed < total:
+            log.info(
+                "Organize batch %s progress: %d/%d processed (moved=%d, errors=%d)",
+                batch_id, processed, total, moved, move_failures,
+            )
     db.ex(
         "UPDATE move_batches SET status='done', total=?, done=?, completed_at=datetime('now') WHERE id=?",
         (moved, moved, batch_id),
     )
     ctx.progress(processed, total, "Organize complete")
-    unmatched = result["unmatched"]
-    unmatched_count = len(unmatched) if isinstance(unmatched, list) else int(unmatched or 0)
     log.info(
-        "Organize batch %s completed in %.2fs (library=#%d, moved=%d/%d, in_place=%d, unmatched=%d, output=%s)",
+        "Organize batch %s completed in %.2fs (library=#%d, moved=%d/%d, in_place=%d, unmatched=%d, missing=%d, errors=%d, output=%s)",
         batch_id,
         time.monotonic() - t0,
         library_id,
@@ -560,13 +579,15 @@ def move_files(ctx, library_id: int, meta: dict | None = None) -> dict:
         total,
         already_in_place,
         unmatched_count,
+        missing_sources,
+        move_failures,
         output_root,
     )
     return {
         "batch_id": batch_id,
         "moved": moved,
         "already_in_place": already_in_place,
-        "unmatched": unmatched,
+        "unmatched": unmatched_count,
     }
 
 
@@ -584,6 +605,7 @@ def undo_batch(ctx, library_id: int, meta: dict | None = None) -> dict:
     moves = db.q("SELECT * FROM moves WHERE batch_id=? AND status='done' ORDER BY id DESC", (batch_id,))
     ctx.set_total(len(moves))
     ctx.stage("undo", f"Undoing {len(moves):,} moves", 0)
+    log.info("Undo batch %s starting for library #%d (%d move(s))", batch_id, library_id, len(moves))
     done = 0
     for move in moves:
         ctx.check_cancel()
@@ -606,6 +628,8 @@ def undo_batch(ctx, library_id: int, meta: dict | None = None) -> dict:
             log.error("undo failed %s -> %s: %s", current, original, exc)
         done += 1
         ctx.progress(done, len(moves), f"Undoing · {done:,}/{len(moves):,}")
+        if len(moves) > 250 and done % 250 == 0 and done < len(moves):
+            log.info("Undo batch %s progress: %d/%d", batch_id, done, len(moves))
     db.ex(
         "UPDATE move_batches SET undo_status='done', status='undone' WHERE id=?",
         (batch_id,),
@@ -1001,6 +1025,14 @@ def assign_person_folder(
                 (db.dumps(new_rule), target_node["id"]),
             )
 
+    log.info(
+        "Updated person #%d '%s' folder mapping -> node=%s (mode=%s, library=#%d)",
+        person_id,
+        person["name"],
+        target_node["id"] if target_node else None,
+        mode,
+        target_library_id,
+    )
     return {
         "ok": True,
         "person_id": person_id,

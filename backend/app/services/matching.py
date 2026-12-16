@@ -359,13 +359,14 @@ def run_matching(ctx, library_id: int, start: float = 0.0, end: float = 1.0) -> 
 
     ctx.progress(total, total, "Rebuilding per-photo identities")
     rebuild_photo_people(library_id)
-    ctx.progress(total, total, f"Matching done · {stats}")
+    ctx.progress(total, total, f"Matching done · auto={stats['auto']:,}, review={stats['review']:,}")
     log.info(
-        "Matching complete for library #%d in %.2fs (faces=%d, people=%d): auto=%d, review=%d, confirmed=%d, rejected=%d, unassigned=%d",
+        "Matching complete for library #%d in %.2fs (faces=%d, people=%d, updated=%d): auto=%d, review=%d, confirmed=%d, rejected=%d, unassigned=%d",
         library_id,
         time.monotonic() - t0,
         total,
         stats["people"],
+        stats["updated_faces"],
         stats["auto"],
         stats["review"],
         stats["confirmed"],

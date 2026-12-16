@@ -63,8 +63,8 @@ def create_library(payload: LibraryCreate):
     for key, value in (payload.settings or {}).items():
         if key in ALLOWED_SETTING_KEYS:
             settings[key] = value
-    if settings.get("analysis_mode") not in ("thorough", "fast"):
-        settings["analysis_mode"] = "thorough"
+    if settings.get("analysis_mode") not in ("past", "thorough", "fast"):
+        settings["analysis_mode"] = "past"
     settings["output_dir"] = str(output)
     name = (payload.name or root.name or "My photos").strip()
     lib_id = db.ex(
@@ -76,7 +76,8 @@ def create_library(payload: LibraryCreate):
     taxonomy.seed_taxonomy(lib_id)
     job = None
     if payload.analyze:
-        job = jobs.create_job(lib_id, "analyze", {"mode": "full"})
+        initial_mode = "past" if settings.get("analysis_mode") == "past" else "full"
+        job = jobs.create_job(lib_id, "analyze", {"mode": initial_mode})
     lib = get_library(lib_id)
     return {"library": _library_summary(lib), "job": job}
 
@@ -134,6 +135,8 @@ def update_library(library_id: int, payload: LibraryPatch):
             for key, value in payload.settings.items():
                 if key in ALLOWED_SETTING_KEYS:
                     merged[key] = value
+        if merged.get("analysis_mode") not in ("past", "thorough", "fast"):
+            merged["analysis_mode"] = "past"
         if root_changed and "include_subdirs" not in (payload.settings or {}):
             merged["include_subdirs"] = []
         if "output_dir" in fields:
@@ -180,7 +183,7 @@ def delete_library(library_id: int):
 def analyze_library(library_id: int, payload: AnalyzeRequest):
     get_library(library_id)
     mode = payload.mode
-    if mode not in ("full", "scan", "faces", "semantics", "duplicates", "clusters", "match", "tags"):
+    if mode not in ("full", "past", "scan", "faces", "semantics", "duplicates", "clusters", "match", "tags"):
         raise HTTPException(400, "Unknown analyze mode")
     active = jobs.active_job(library_id)
     if active and active["kind"] != "match":

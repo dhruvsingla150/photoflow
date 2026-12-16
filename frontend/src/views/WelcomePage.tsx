@@ -38,7 +38,7 @@ export function WelcomePage() {
   const [nameTouched, setNameTouched] = useState(false)
   const [outputDir, setOutputDir] = useState('')
   const [keepExistingDest, setKeepExistingDest] = useState(true)
-  const [mode, setMode] = useState<'thorough' | 'fast'>('thorough')
+  const [mode, setMode] = useState<'past' | 'fast' | 'thorough'>('past')
   const [analyze, setAnalyze] = useState(true)
   const [pickerOpen, setPickerOpen] = useState(false)
   const [pickerTarget, setPickerTarget] = useState<'root' | 'output'>('root')
@@ -233,12 +233,12 @@ export function WelcomePage() {
             <div className="mode-cards">
               <button
                 type="button"
-                aria-pressed={mode === 'thorough'}
-                className={cx('mode-card', mode === 'thorough' && 'is-active')}
-                onClick={() => setMode('thorough')}
+                aria-pressed={mode === 'past'}
+                className={cx('mode-card', mode === 'past' && 'is-active')}
+                onClick={() => setMode('past')}
               >
-                <span className="mode-card__title">Thorough <em>recommended</em></span>
-                <span>Multi-pass face detection, every moment understood, duplicates grouped.</span>
+                <span className="mode-card__title">Past mode <em>fast &amp; simple</em></span>
+                <span>Single-pass face detection &amp; people matching like the original Thailand/WhatsApp scripts. Skips SigLIP &amp; YOLO.</span>
               </button>
               <button
                 type="button"
@@ -246,8 +246,17 @@ export function WelcomePage() {
                 className={cx('mode-card', mode === 'fast' && 'is-active')}
                 onClick={() => setMode('fast')}
               >
-                <span className="mode-card__title">Quick first pass</span>
-                <span>Faster scan. Perfect for testing before a deep sort.</span>
+                <span className="mode-card__title">Quick full pass</span>
+                <span>Faster face pass plus moments &amp; duplicate grouping.</span>
+              </button>
+              <button
+                type="button"
+                aria-pressed={mode === 'thorough'}
+                className={cx('mode-card', mode === 'thorough' && 'is-active')}
+                onClick={() => setMode('thorough')}
+              >
+                <span className="mode-card__title">Thorough</span>
+                <span>Multi-pass face detection, YOLO bodies, SigLIP moments &amp; duplicates.</span>
               </button>
             </div>
             </div>

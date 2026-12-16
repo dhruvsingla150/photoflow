@@ -68,8 +68,11 @@ export function DashboardPage() {
   const heroItems = constellationQuery.data?.items ?? []
   const recentPhotos = recentQuery.data?.items ?? []
 
+  const preferredMode: 'past' | 'full' = library.settings.analysis_mode === 'past' ? 'past' : 'full'
+
   const analyze = useMutation({
-    mutationFn: () => api.post(`/api/libraries/${libraryId}/analyze`, { mode: 'full' }),
+    mutationFn: (modeOverride?: 'past' | 'full') =>
+      api.post(`/api/libraries/${libraryId}/analyze`, { mode: modeOverride ?? preferredMode }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['active-job', libraryId] })
       toast.info(stats.photos ? 'Analysis started' : 'Scanning your library…', 'You can keep browsing while PhotoFlow works.')
@@ -128,8 +131,10 @@ export function DashboardPage() {
         body: stoppedEarly
           ? 'Resume where you left off, clear and reset, or switch to a smaller folder.'
           : 'Find people, group smart moments, and spot duplicate shots automatically.',
-        cta: stats.photos ? 'Resume analysis' : 'Analyze library',
-        onClick: () => analyze.mutate(),
+        cta: preferredMode === 'past'
+          ? (stats.photos ? 'Resume Past mode' : 'Run Past mode')
+          : (stats.photos ? 'Resume analysis' : 'Analyze library'),
+        onClick: () => analyze.mutate(preferredMode),
       }
     }
     if (stats.review_faces > 0) {
@@ -205,10 +210,19 @@ export function DashboardPage() {
                 {job.cancel_requested ? 'Stopping…' : 'Stop job'}
               </button>
             ) : needsAnalysis ? (
-              <button className="btn btn--primary" onClick={() => analyze.mutate()} disabled={analyze.isPending}>
-                {analyze.isPending ? <Spinner size={15} /> : <ScanFace size={16} />}
-                {stats.photos ? 'Resume analysis' : 'Analyze library'}
-              </button>
+              <>
+                <button className="btn btn--primary" onClick={() => analyze.mutate(preferredMode)} disabled={analyze.isPending}>
+                  {analyze.isPending ? <Spinner size={15} /> : <ScanFace size={16} />}
+                  {preferredMode === 'past'
+                    ? (stats.photos ? 'Resume Past mode' : 'Run Past mode')
+                    : (stats.photos ? 'Resume analysis' : 'Analyze library')}
+                </button>
+                {preferredMode !== 'past' ? (
+                  <button className="btn btn--soft" onClick={() => analyze.mutate('past')} disabled={analyze.isPending}>
+                    <ScanFace size={15} /> Run Past mode
+                  </button>
+                ) : null}
+              </>
             ) : (
               <Link className="btn btn--primary" to={`/l/${libraryId}/organize`}>
                 <FolderTree size={16} /> Organize folders

@@ -9,7 +9,7 @@ from fastapi.responses import FileResponse
 from .. import db
 from ..config import CACHE_DIR, FACE_DIR
 from ..schemas import FaceConfirm, FaceReject, FacesConfirm, PhotoPatch
-from ..services.images import ensure_preview, generate_cache_images
+from ..services.images import ensure_preview, generate_cache_images, sha256_file
 from ..services.matching import rebuild_photo_people
 from ..services.people_service import (
     assign_faces_to_person,
@@ -309,21 +309,37 @@ def reject_faces_bulk(payload: FaceReject):
 
 
 @router.get("/libraries/{library_id}/faces/review")
-def review_faces(library_id: int, limit: int = 60, offset: int = 0):
+def review_faces(
+    library_id: int,
+    person_id: int | None = None,
+    limit: int = 60,
+    offset: int = 0,
+):
     get_library(library_id)
     limit = max(1, min(200, limit))
+    where = "p.library_id=? AND p.is_missing=0 AND f.match_status='review'"
+    params: list = [library_id]
+    if person_id is not None:
+        where += " AND f.person_id=?"
+        params.append(person_id)
+    order_sql = (
+        "COALESCE(f.match_score, 0) DESC, f.quality DESC"
+        if person_id is not None
+        else "COALESCE(pe.priority, 0) DESC, COALESCE(f.match_score, 0) DESC, f.quality DESC"
+    )
     rows = db.q(
-        """SELECT f.*, p.filename, p.taken_at, pe.name AS candidate_name, pe.color AS candidate_color
-           FROM faces f JOIN photos p ON p.id=f.photo_id
-           LEFT JOIN people pe ON pe.id=f.person_id
-           WHERE p.library_id=? AND p.is_missing=0 AND f.match_status='review'
-           ORDER BY f.quality DESC LIMIT ? OFFSET ?""",
-        (library_id, limit, offset),
+        f"""SELECT f.*, p.filename, p.taken_at, pe.name AS candidate_name, pe.color AS candidate_color
+            FROM faces f JOIN photos p ON p.id=f.photo_id
+            LEFT JOIN people pe ON pe.id=f.person_id
+            WHERE {where}
+            ORDER BY {order_sql} LIMIT ? OFFSET ?""",
+        (*params, limit, offset),
     )
     total = db.scalar(
-        """SELECT COUNT(*) FROM faces f JOIN photos p ON p.id=f.photo_id
-           WHERE p.library_id=? AND p.is_missing=0 AND f.match_status='review'""",
-        (library_id,), default=0,
+        f"""SELECT COUNT(*) FROM faces f JOIN photos p ON p.id=f.photo_id
+            WHERE {where}""",
+        tuple(params),
+        default=0,
     )
     return {"items": [face_item(r) for r in rows], "total": total}
 
@@ -336,12 +352,13 @@ def photo_thumb(photo_id: int, size: int):
     path = cache_file(photo.get(key))
     if path is None:
         source = Path(photo["path"])
-        if not source.exists() or not photo["sha256"]:
+        if not source.exists():
             raise HTTPException(404, "Thumbnail unavailable")
-        cache = generate_cache_images(source, photo["sha256"])
+        sha = photo["sha256"] or sha256_file(source)
+        cache = generate_cache_images(source, sha)
         db.ex(
-            "UPDATE photos SET thumb_512=?, thumb_128=?, sharpness=?, brightness=?, phash=? WHERE id=?",
-            (cache["thumb_512"], cache["thumb_128"], cache["sharpness"], cache["brightness"], cache["phash"], photo_id),
+            "UPDATE photos SET sha256=?, thumb_512=?, thumb_128=?, sharpness=?, brightness=?, phash=? WHERE id=?",
+            (sha, cache["thumb_512"], cache["thumb_128"], cache["sharpness"], cache["brightness"], cache["phash"], photo_id),
         )
         path = cache_file(cache["thumb_512" if size == 512 else "thumb_128"])
     if path is None:
@@ -352,21 +369,20 @@ def photo_thumb(photo_id: int, size: int):
 @router.get("/media/photo/{photo_id}/preview")
 def photo_preview(photo_id: int):
     photo = get_photo(photo_id)
-    if not photo["sha256"]:
-        raise HTTPException(404, "Preview unavailable")
     preview = cache_file(photo.get("preview"))
     if preview is None:
         source = Path(photo["path"])
         if not source.exists():
             raise HTTPException(404, "File missing")
+        sha = photo["sha256"] or sha256_file(source)
         try:
-            preview = ensure_preview(source, photo["sha256"])
+            preview = ensure_preview(source, sha)
         except Exception as exc:
             raise HTTPException(500, f"Could not generate preview: {exc}")
         try:
             db.ex(
-                "UPDATE photos SET preview=? WHERE id=?",
-                (str(preview.relative_to(CACHE_DIR)), photo_id),
+                "UPDATE photos SET sha256=?, preview=? WHERE id=?",
+                (sha, str(preview.relative_to(CACHE_DIR)), photo_id),
             )
         except Exception:
             pass

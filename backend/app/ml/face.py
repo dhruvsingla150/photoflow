@@ -12,7 +12,14 @@ import cv2
 import numpy as np
 from skimage.transform import SimilarityTransform
 
-from ..config import BASE_DIR, FACE_DET_SIZE, FACE_DET_THRESH, FACE_MODEL_NAME
+from ..config import (
+    BASE_DIR,
+    FACE_DET_SIZE,
+    FACE_DET_THRESH,
+    FACE_MODEL_NAME,
+    FAST_FACE_DET_SIZE,
+    PAST_FACE_DET_SIZE,
+)
 
 log = logging.getLogger("photoflow.face")
 
@@ -283,10 +290,20 @@ class FaceEngine:
     def detect(self, img: np.ndarray, mode: str = "thorough", det_thresh: float | None = None) -> list[Detection]:
         h, w = img.shape[:2]
         thresh = self.det_thresh if det_thresh is None else float(det_thresh)
-        dets: list[Detection] = self._detect(img, (FACE_DET_SIZE, FACE_DET_SIZE), thresh)
         long_side = max(h, w)
 
-        if mode == "thorough":
+        if mode == "past":
+            dets = self._detect(img, (PAST_FACE_DET_SIZE, PAST_FACE_DET_SIZE), thresh)
+            dets = [
+                d for d in dets
+                if (d.bbox[2] - d.bbox[0]) >= 16.0 and (d.bbox[3] - d.bbox[1]) >= 16.0
+            ]
+        elif mode == "fast":
+            dets = self._detect(img, (FAST_FACE_DET_SIZE, FAST_FACE_DET_SIZE), thresh)
+            if not dets and long_side > 1600:
+                dets.extend(self._detect(img, (1280, 1280), max(0.35, thresh - 0.05)))
+        else:
+            dets = self._detect(img, (FACE_DET_SIZE, FACE_DET_SIZE), thresh)
             if long_side > 2400:
                 for (x0, y0, x1, y1) in self._tile_boxes(w, h):
                     tile = img[y0:y1, x0:x1]
@@ -324,15 +341,9 @@ class FaceEngine:
                 dets.extend(self._padded_closeup(img, thresh))
             if not dets:
                 dets.extend(self._rotated_pass(img, 180))
-        else:
-            if not dets and long_side > 1600:
-                dets.extend(self._detect(img, (1280, 1280), max(0.35, thresh - 0.05)))
-            if not dets:
-                dets.extend(self._padded_closeup(img, thresh))
 
         dets = merge_detections(dets)
-        for det in dets:
-            self._finalize(det)
+        self._finalize_batch(dets)
         return dets
 
     def _padded_closeup(self, img: np.ndarray, base_thresh: float | None = None) -> list[Detection]:
@@ -374,6 +385,81 @@ class FaceEngine:
             return dets
         return []
 
+    def _populate_metrics_and_crop(self, det: Detection, aligned_blur: np.ndarray) -> None:
+        work_img = det.work_img
+        work_kps = det.work_kps
+        gray = cv2.cvtColor(aligned_blur, cv2.COLOR_BGR2GRAY)
+        det.blur = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        bbox = det.bbox
+        size_px = float(min(max(0, bbox[2] - bbox[0]), max(0, bbox[3] - bbox[1])))
+        det.size_px = size_px
+
+        size_score = min(1.0, size_px / 110.0)
+        blur_score = min(1.0, det.blur / 450.0)
+        det.quality = float(0.48 * det.det_score + 0.30 * size_score + 0.22 * blur_score)
+
+        try:
+            det.crop = align_face(work_img, work_kps, image_size=256)
+        except Exception as exc:
+            log.debug("Face 256px crop alignment failed: %s", exc)
+            det.crop = None
+
+    def _finalize_batch(self, dets: list[Detection], batch_size: int = 8) -> None:
+        """Compute embeddings and crops for detections, batching ArcFace inference when possible."""
+        if not dets:
+            return
+        if len(dets) == 1 or not hasattr(self.rec_model, "get_feat"):
+            for det in dets:
+                self._finalize(det)
+            return
+
+        rec_input = getattr(self.rec_model, "input_size", (112, 112))
+        rec_size = int(rec_input[0]) if rec_input else 112
+
+        aligned_pairs: list[tuple[Detection, np.ndarray]] = []
+        for det in dets:
+            if det.work_img is None or det.work_kps is None:
+                det.embedding = None
+                continue
+            try:
+                aligned = align_face(det.work_img, det.work_kps, image_size=rec_size)
+                aligned_pairs.append((det, aligned))
+            except Exception as exc:
+                log.warning("Face alignment failed (det_score=%.2f): %s", det.det_score, exc)
+                det.embedding = None
+
+        for offset in range(0, len(aligned_pairs), batch_size):
+            chunk = aligned_pairs[offset:offset + batch_size]
+            crops = [aligned for _, aligned in chunk]
+            try:
+                feats = np.asarray(self.rec_model.get_feat(crops), dtype=np.float32)
+                if feats.ndim == 1:
+                    feats = feats.reshape(1, -1)
+                if feats.shape[0] != len(chunk):
+                    raise ValueError(f"Expected {len(chunk)} embeddings, got {feats.shape[0]}")
+            except Exception as exc:
+                log.debug("Batch face embedding failed, falling back per-face: %s", exc)
+                for det, _ in chunk:
+                    self._finalize(det)
+                continue
+
+            for (det, aligned_rec), raw_vec in zip(chunk, feats):
+                emb = raw_vec.reshape(-1)
+                if emb.size == 0 or not np.all(np.isfinite(emb)):
+                    det.embedding = None
+                    continue
+                norm = float(np.linalg.norm(emb))
+                if norm <= 1e-9:
+                    det.embedding = None
+                    continue
+                det.embedding = emb / norm
+                aligned_blur = (
+                    aligned_rec
+                    if rec_size == 112
+                    else align_face(det.work_img, det.work_kps, image_size=112)
+                )
+                self._populate_metrics_and_crop(det, aligned_blur)
+
     def _finalize(self, det: Detection) -> None:
         work_img = det.work_img
         work_kps = det.work_kps
@@ -404,21 +490,7 @@ class FaceEngine:
         det.embedding = emb
 
         aligned_blur = aligned_rec if rec_size == 112 else align_face(work_img, work_kps, image_size=112)
-        gray = cv2.cvtColor(aligned_blur, cv2.COLOR_BGR2GRAY)
-        det.blur = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-        bbox = det.bbox
-        size_px = float(min(max(0, bbox[2] - bbox[0]), max(0, bbox[3] - bbox[1])))
-        det.size_px = size_px
-
-        size_score = min(1.0, size_px / 110.0)
-        blur_score = min(1.0, det.blur / 450.0)
-        det.quality = float(0.48 * det.det_score + 0.30 * size_score + 0.22 * blur_score)
-
-        try:
-            det.crop = align_face(work_img, work_kps, image_size=256)
-        except Exception as exc:
-            log.debug("Face 256px crop alignment failed: %s", exc)
-            det.crop = None
+        self._populate_metrics_and_crop(det, aligned_blur)
 
     def detect_reference(self, img_rgb: np.ndarray) -> list[Detection]:
         img = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2BGR)

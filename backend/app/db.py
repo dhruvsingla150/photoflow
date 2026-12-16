@@ -106,6 +106,7 @@ CREATE TABLE IF NOT EXISTS people (
     color TEXT NOT NULL DEFAULT '#E4572E',
     threshold REAL,
     notes TEXT,
+    priority INTEGER NOT NULL DEFAULT 0,
     is_ignored INTEGER NOT NULL DEFAULT 0,
     avatar_face_id INTEGER,
     avatar_ref_id INTEGER,
@@ -422,6 +423,7 @@ def _migrate_shared_people(conn: sqlite3.Connection) -> bool:
                     color TEXT NOT NULL DEFAULT '#E4572E',
                     threshold REAL,
                     notes TEXT,
+                    priority INTEGER NOT NULL DEFAULT 0,
                     is_ignored INTEGER NOT NULL DEFAULT 0,
                     avatar_face_id INTEGER,
                     avatar_ref_id INTEGER,
@@ -429,12 +431,14 @@ def _migrate_shared_people(conn: sqlite3.Connection) -> bool:
                     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
                 )"""
             )
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(people)").fetchall()}
+            priority_expr = "COALESCE(priority, 0)" if "priority" in cols else "0"
             conn.execute(
-                """INSERT INTO people_new
-                   (id, library_id, name, color, threshold, notes, is_ignored, avatar_face_id, avatar_ref_id, created_at, updated_at)
-                   SELECT id, library_id, TRIM(name), color, threshold, notes, is_ignored,
-                          avatar_face_id, avatar_ref_id, created_at, updated_at
-                   FROM people"""
+                f"""INSERT INTO people_new
+                    (id, library_id, name, color, threshold, notes, priority, is_ignored, avatar_face_id, avatar_ref_id, created_at, updated_at)
+                    SELECT id, library_id, TRIM(name), color, threshold, notes, {priority_expr}, is_ignored,
+                           avatar_face_id, avatar_ref_id, created_at, updated_at
+                    FROM people"""
             )
             conn.execute("DROP TABLE people")
             conn.execute("ALTER TABLE people_new RENAME TO people")
@@ -457,6 +461,8 @@ def init_db() -> None:
             conn.execute("ALTER TABLE people ADD COLUMN avatar_face_id INTEGER")
         if "avatar_ref_id" not in cols:
             conn.execute("ALTER TABLE people ADD COLUMN avatar_ref_id INTEGER")
+        if "priority" not in cols:
+            conn.execute("ALTER TABLE people ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
         conn.commit()
         migrated = _migrate_shared_people(conn)
         _initialized = True

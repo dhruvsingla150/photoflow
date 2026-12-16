@@ -33,6 +33,7 @@ def face_item(face: dict) -> dict:
         "photo_id": face.get("photo_id"),
         "photo_thumb_url": f"/api/media/photo/{face['photo_id']}/thumb/512" if face.get("photo_id") else None,
         "match_status": face.get("match_status"),
+        "match_score": face.get("match_score"),
         "person_id": face.get("person_id"),
         "candidate_name": face.get("candidate_name"),
         "candidate_color": face.get("candidate_color"),

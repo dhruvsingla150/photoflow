@@ -101,3 +101,65 @@ def test_compute_duplicates_exact_near_burst_and_actions(client, make_library, m
     assert p2.exists()
     assert db.q1("SELECT dupe_status FROM photos WHERE id=?", (id2,))["dupe_status"] == "candidate"
     assert db.q1("SELECT status FROM duplicate_groups WHERE id=?", (exact_gid,))["status"] == "open"
+
+
+def test_standalone_duplicates_step_and_scan_folder_endpoint(client, tmp_path, make_image, monkeypatch):
+    from app.services import pipeline
+
+    target_dir = tmp_path / "some_repo_photos"
+    target_dir.mkdir()
+    src = make_image(target_dir / "orig.jpg", size=(400, 300), color=(90, 130, 210))
+    (target_dir / "copy.jpg").write_bytes(src.read_bytes())
+    make_image(target_dir / "other.jpg", size=(400, 300), color=(210, 60, 40))
+
+    queued: list[tuple[int, str, dict]] = []
+
+    def _fake_create_job(lib_id, kind, meta=None):
+        queued.append((lib_id, kind, dict(meta or {})))
+        return {"id": len(queued), "library_id": lib_id, "kind": kind, "status": "queued"}
+
+    monkeypatch.setattr("app.api.duplicates.jobs.create_job", _fake_create_job)
+    monkeypatch.setattr(
+        pipeline,
+        "run_faces",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("run_faces must not run in duplicates mode")),
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "run_semantics",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("run_semantics must not run in duplicates mode")),
+    )
+
+    # Missing folder rejected cleanly
+    bad = client.post("/api/duplicates/scan-folder", json={"folder_path": str(tmp_path / "missing")})
+    assert bad.status_code == 400
+
+    # Pointing to an untracked folder creates the library & queues mode="duplicates"
+    res1 = client.post("/api/duplicates/scan-folder", json={"folder_path": str(target_dir)})
+    assert res1.status_code == 200
+    body1 = res1.json()
+    assert body1["created"] is True
+    lib_id = body1["library"]["id"]
+    assert queued[-1] == (lib_id, "analyze", {"mode": "duplicates"})
+
+    # Re-pointing to the same folder reuses the library
+    res2 = client.post("/api/duplicates/scan-folder", json={"folder_path": str(target_dir)})
+    assert res2.status_code == 200
+    assert res2.json()["created"] is False
+    assert res2.json()["library"]["id"] == lib_id
+
+    # Standalone library duplicate scan endpoint also queues mode="duplicates"
+    res3 = client.post(f"/api/libraries/{lib_id}/duplicates/scan")
+    assert res3.status_code == 200
+    assert queued[-1] == (lib_id, "analyze", {"mode": "duplicates"})
+
+    # Executing mode="duplicates" scans + computes duplicate groups without faces/SigLIP
+    ctx = _dummy_ctx(lib_id)
+    summary = pipeline.run_kind(ctx, "analyze", lib_id, {"mode": "duplicates"})
+    assert summary["groups"] == 1
+    assert summary["duplicates"] == 2
+    groups_resp = client.get(f"/api/libraries/{lib_id}/duplicates")
+    assert groups_resp.status_code == 200
+    assert groups_resp.json()["total"] == 1
+    assert groups_resp.json()["groups"][0]["kind"] == "exact"
+

@@ -1,12 +1,17 @@
 """Duplicate cleanup endpoints."""
 from __future__ import annotations
 
+from pathlib import Path
+
 from fastapi import APIRouter, HTTPException
 
 from .. import db
-from ..schemas import DuplicateGroupPatch, DuplicateMoveRequest
-from ..services import jobs
+from ..config import DEFAULT_SETTINGS
+from ..schemas import DuplicateFolderScanRequest, DuplicateGroupPatch, DuplicateMoveRequest
+from ..services import jobs, taxonomy
+from ..services.semantics import seed_categories
 from .helpers import get_library, photo_items
+from .libraries import _library_summary
 
 router = APIRouter(prefix="/api", tags=["duplicates"])
 
@@ -99,3 +104,52 @@ def move_duplicates(library_id: int, payload: DuplicateMoveRequest):
         library_id, "duplicates_move", {"group_ids": payload.group_ids}
     )
     return {"job": job}
+
+
+def _queue_duplicates_job(library_id: int) -> tuple[dict, bool]:
+    active = jobs.active_job(library_id)
+    if active:
+        active_meta = db.loads(active.get("meta_json"), {}) or {}
+        if active["kind"] == "analyze" and active_meta.get("mode") == "duplicates":
+            return active, True
+        raise HTTPException(409, f"A job is already running: {active['kind']}")
+    job = jobs.create_job(library_id, "analyze", {"mode": "duplicates"})
+    return job, False
+
+
+@router.post("/libraries/{library_id}/duplicates/scan")
+def scan_library_duplicates(library_id: int):
+    get_library(library_id)
+    job, already_running = _queue_duplicates_job(library_id)
+    return {"job": job, "already_running": already_running}
+
+
+@router.post("/duplicates/scan-folder")
+def scan_folder_duplicates(payload: DuplicateFolderScanRequest):
+    folder = Path(payload.folder_path).expanduser().resolve()
+    if not folder.is_dir():
+        raise HTTPException(400, f"Folder does not exist: {folder}")
+
+    lib = db.q1("SELECT * FROM libraries WHERE root_path=?", (str(folder),))
+    created = False
+    if not lib:
+        output = folder / "PhotoFlow Sorted"
+        settings = {**DEFAULT_SETTINGS, "output_dir": str(output)}
+        name = (payload.name or folder.name or "Duplicates").strip()
+        lib_id = db.ex(
+            """INSERT INTO libraries (name, root_path, output_dir, status, settings_json)
+               VALUES (?,?,?,?,?)""",
+            (name, str(folder), str(output), "new", db.dumps(settings)),
+        )
+        seed_categories(lib_id)
+        taxonomy.seed_taxonomy(lib_id)
+        lib = get_library(lib_id)
+        created = True
+
+    job, already_running = _queue_duplicates_job(lib["id"])
+    return {
+        "library": _library_summary(lib),
+        "job": job,
+        "created": created,
+        "already_running": already_running,
+    }

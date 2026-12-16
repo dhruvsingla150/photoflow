@@ -55,16 +55,23 @@ def _next_color() -> str:
     return PERSON_COLORS[count % len(PERSON_COLORS)]
 
 
-def create_person(library_id: int | None, name: str, color: str | None = None, threshold: float | None = None) -> dict:
+def create_person(
+    library_id: int | None,
+    name: str,
+    color: str | None = None,
+    threshold: float | None = None,
+    priority: int = 0,
+) -> dict:
     name = name.strip()
     if not name:
         raise ValueError("Name is required")
     existing = db.q1("SELECT * FROM people WHERE LOWER(name)=LOWER(?)", (name,))
     if existing:
         raise ValueError(f"A person named '{name}' already exists")
+    prio = max(0, int(priority or 0))
     person_id = db.ex(
-        "INSERT INTO people (library_id, name, color, threshold) VALUES (?,?,?,?)",
-        (library_id, name, color or _next_color(), threshold),
+        "INSERT INTO people (library_id, name, color, threshold, priority) VALUES (?,?,?,?,?)",
+        (library_id, name, color or _next_color(), threshold, prio),
     )
     if library_id is not None:
         ensure_person_node(library_id, person_id, name)
@@ -215,8 +222,31 @@ def list_people(library_id: int) -> list[dict]:
             default=0,
         )
         person["mapped_folders"] = folder_map.get(pid, [])
-    people.sort(key=lambda p: (-p["photo_count"], -p["total_photo_count"], p["name"].lower()))
+    people.sort(
+        key=lambda p: (
+            -int(p.get("priority") or 0),
+            -p["photo_count"],
+            -p["total_photo_count"],
+            p["name"].lower(),
+        )
+    )
     return people
+
+
+def set_people_priorities(items: list[dict], library_id: int | None = None) -> list[dict] | None:
+    """Batch-update priority weights across people."""
+    if items:
+        with db.tx() as conn:
+            for entry in items:
+                pid = int(entry["person_id"])
+                prio = max(0, int(entry.get("priority") or 0))
+                conn.execute(
+                    "UPDATE people SET priority=?, updated_at=datetime('now') WHERE id=?",
+                    (prio, pid),
+                )
+    if library_id is not None:
+        return list_people(library_id)
+    return None
 
 
 def set_person_avatar(
@@ -260,10 +290,12 @@ def update_person(person_id: int, fields: dict, library_id: int | None = None) -
     person = db.q1("SELECT * FROM people WHERE id=?", (person_id,))
     if not person:
         raise ValueError("Person not found")
-    allowed = {"name", "color", "threshold", "notes", "is_ignored"}
+    allowed = {"name", "color", "threshold", "notes", "priority", "is_ignored"}
     updates = {k: v for k, v in fields.items() if k in allowed}
     if not updates:
         return get_person(person_id, library_id=library_id)
+    if "priority" in updates:
+        updates["priority"] = max(0, int(updates["priority"] or 0))
     if "name" in updates:
         name = str(updates["name"]).strip()
         if not name:
@@ -353,6 +385,9 @@ def merge_people(source_id: int, target_id: int, library_id: int | None = None) 
                 "UPDATE people SET avatar_face_id=?, avatar_ref_id=? WHERE id=?",
                 (source.get("avatar_face_id"), source.get("avatar_ref_id"), target_id),
             )
+    best_priority = max(int(target.get("priority") or 0), int(source.get("priority") or 0))
+    if best_priority != int(target.get("priority") or 0):
+        db.ex("UPDATE people SET priority=? WHERE id=?", (best_priority, target_id))
     db.ex("DELETE FROM face_rejections WHERE person_id=?", (source_id,))
     remove_person_node(None, source_id)
     replace_person_in_rules(source_id, target_id)

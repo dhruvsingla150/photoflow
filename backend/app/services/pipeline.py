@@ -52,21 +52,39 @@ def _release_torch_cache() -> None:
         log.debug("Failed clearing CUDA cache: %s", exc)
 
 
+def run_past(ctx, library_id: int) -> dict:
+    """Fast face-only pipeline matching the original Thailand/WhatsApp scripts (no YOLO/SigLIP)."""
+    t0 = time.monotonic()
+    log.info("Starting Past mode analysis pipeline for library #%d", library_id)
+    _prepare_library(library_id)
+    ctx.set_band(0.0, 0.04)
+    scan_library(ctx, library_id, lightweight=True)
+    run_faces(ctx, library_id, 0.04, 0.86, mode_override="past")
+    run_clustering(ctx, library_id, 0.86, 0.93)
+    run_matching(ctx, library_id, 0.93, 1.00)
+    _release_torch_cache()
+    _touch_analyzed(library_id)
+    stats = get_stats(library_id)
+    log.info("Past mode pipeline complete for library #%d in %.2fs", library_id, time.monotonic() - t0)
+    return stats
+
+
 def run_full(ctx, library_id: int) -> dict:
     t0 = time.monotonic()
     log.info("Starting full analysis pipeline for library #%d", library_id)
     _prepare_library(library_id)
+    ctx.set_band(0.0, 0.12)
     scan_library(ctx, library_id)
-    run_faces(ctx, library_id, 0.12, 0.52)
-    run_bodies(ctx, library_id, 0.52, 0.60)
+    run_faces(ctx, library_id, 0.12, 0.50)
+    run_clustering(ctx, library_id, 0.50, 0.56)
+    run_matching(ctx, library_id, 0.56, 0.62)
+    run_bodies(ctx, library_id, 0.62, 0.70)
     _release_torch_cache()
-    run_semantics(ctx, library_id, 0.60, 0.80)
+    run_semantics(ctx, library_id, 0.70, 0.90)
     _release_torch_cache()
-    duplicates.compute_duplicates(ctx, library_id, 0.80, 0.86)
-    run_clustering(ctx, library_id, 0.86, 0.92)
-    run_matching(ctx, library_id, 0.92, 0.98)
-    ctx.set_band(0.98, 1.0)
-    ctx.stage("tags", "Applying semantic tags", 0.98)
+    duplicates.compute_duplicates(ctx, library_id, 0.90, 0.97)
+    ctx.set_band(0.97, 1.0)
+    ctx.stage("tags", "Applying semantic tags", 0.97)
     apply_categories(library_id)
     _touch_analyzed(library_id)
     stats = get_stats(library_id)
@@ -81,16 +99,28 @@ def run_kind(ctx, kind: str, library_id: int | None, meta: dict | None = None) -
             raise ValueError("library_id required")
         mode = meta.get("mode", "full")
         _prepare_library(library_id)
+        if mode == "past":
+            return run_past(ctx, library_id)
         if mode == "full":
             return run_full(ctx, library_id)
         if mode == "scan":
             ctx.set_band(0.0, 1.0)
             return scan_library(ctx, library_id)
         if mode == "faces":
-            run_faces(ctx, library_id, 0.0, 0.65)
-            run_bodies(ctx, library_id, 0.65, 0.75)
-            run_clustering(ctx, library_id, 0.75, 0.88)
-            run_matching(ctx, library_id, 0.88, 1.0)
+            settings = db.loads(
+                (db.q1("SELECT settings_json FROM libraries WHERE id=?", (library_id,)) or {}).get("settings_json"),
+                {},
+            ) or {}
+            is_past = settings.get("analysis_mode") == "past"
+            if is_past:
+                run_faces(ctx, library_id, 0.0, 0.78, mode_override="past")
+                run_clustering(ctx, library_id, 0.78, 0.89)
+                run_matching(ctx, library_id, 0.89, 1.0)
+            else:
+                run_faces(ctx, library_id, 0.0, 0.65)
+                run_bodies(ctx, library_id, 0.65, 0.75)
+                run_clustering(ctx, library_id, 0.75, 0.88)
+                run_matching(ctx, library_id, 0.88, 1.0)
             _touch_analyzed(library_id)
             return {"ok": True}
         if mode == "semantics":
@@ -100,7 +130,9 @@ def run_kind(ctx, kind: str, library_id: int | None, meta: dict | None = None) -
             _touch_analyzed(library_id)
             return {"ok": True}
         if mode == "duplicates":
-            return duplicates.compute_duplicates(ctx, library_id, 0.0, 1.0)
+            ctx.set_band(0.0, 0.65)
+            scan_library(ctx, library_id)
+            return duplicates.compute_duplicates(ctx, library_id, 0.65, 1.0)
         if mode == "clusters":
             run_clustering(ctx, library_id, 0.0, 0.8)
             run_matching(ctx, library_id, 0.8, 1.0)

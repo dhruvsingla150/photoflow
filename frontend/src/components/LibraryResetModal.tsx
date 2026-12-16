@@ -62,7 +62,8 @@ export function LibraryResetModal({
         clear_people: scope === 'photos' && clearPeople,
       })
       if (runAfterReset) {
-        await api.post(`/api/libraries/${libraryId}/analyze`, { mode: 'full' })
+        const mode = library.settings.analysis_mode === 'past' ? 'past' : 'full'
+        await api.post(`/api/libraries/${libraryId}/analyze`, { mode })
       }
     },
     onSuccess: (_, scope) => {
@@ -85,7 +86,8 @@ export function LibraryResetModal({
         name: library.name === library.root_path.split('/').filter(Boolean).pop() ? folderName : library.name,
       })
       if (runAfterReset) {
-        await api.post(`/api/libraries/${libraryId}/analyze`, { mode: 'full' })
+        const mode = library.settings.analysis_mode === 'past' ? 'past' : 'full'
+        await api.post(`/api/libraries/${libraryId}/analyze`, { mode })
       }
     },
     onSuccess: (_, vars) => {

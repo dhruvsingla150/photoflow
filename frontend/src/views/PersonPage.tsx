@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowLeft,
+  ArrowUpToLine,
   Camera,
   Check,
   Folder,
@@ -12,6 +13,7 @@ import {
   RotateCcw,
   ScanFace,
   Sparkles,
+  Star,
   Trash2,
   Upload,
   UserRoundX,
@@ -59,6 +61,8 @@ export function PersonPage() {
   const [mergeTarget, setMergeTarget] = useState('')
   const [uploading, setUploading] = useState(false)
   const [showAllFaces, setShowAllFaces] = useState(false)
+  const [reviewLimit, setReviewLimit] = useState(24)
+  const reviewSectionRef = useRef<HTMLElement>(null)
   const removedIds = useRef(new Set<number>())
 
   const personQuery = useQuery({
@@ -79,12 +83,22 @@ export function PersonPage() {
     queryKey: ['taxonomy', libraryId],
     queryFn: () => api.get<TaxonomyResponse>(`/api/libraries/${libraryId}/taxonomy`),
   })
+  const reviewQuery = useQuery({
+    queryKey: ['review-faces', libraryId, personId, reviewLimit],
+    queryFn: () =>
+      api.get<{ items: Face[]; total: number }>(
+        `/api/libraries/${libraryId}/faces/review?person_id=${personId}&limit=${reviewLimit}`,
+      ),
+    enabled: Number.isFinite(personId) && Boolean(personQuery.data) && !removedIds.current.has(personId),
+  })
 
   const person = personQuery.data
   const people = peopleQuery.data?.people ?? []
   const photos = photosQuery.data?.items ?? person?.photos ?? []
   const refs = person?.refs ?? []
   const faces = person?.faces ?? []
+  const reviewFaces = reviewQuery.data?.items ?? []
+  const reviewTotal = reviewQuery.data?.total ?? person?.review_face_count ?? 0
   const folderOptions = (() => {
     const out: { id: number; label: string }[] = []
     const walk = (nodes: TaxonomyNode[], prefix: string) => {
@@ -104,9 +118,11 @@ export function PersonPage() {
   const [color, setColor] = useState('#E4572E')
   const [notes, setNotes] = useState('')
   const [threshold, setThreshold] = useState(defaultThreshold)
+  const [priority, setPriority] = useState(0)
 
   useEffect(() => {
     setShowAllFaces(false)
+    setReviewLimit(24)
   }, [personId])
 
   const openFacePhoto = async (face: Face) => {
@@ -129,11 +145,13 @@ export function PersonPage() {
     setColor(person.color)
     setNotes(person.notes ?? '')
     setThreshold(person.threshold ?? defaultThreshold)
+    setPriority(person.priority ?? 0)
   }, [person, defaultThreshold])
 
   const invalidateShared = () => {
     queryClient.invalidateQueries({ queryKey: ['people'] })
     queryClient.invalidateQueries({ queryKey: ['clusters'] })
+    queryClient.invalidateQueries({ queryKey: ['review-faces'] })
     queryClient.invalidateQueries({ queryKey: ['albums'] })
     queryClient.invalidateQueries({ queryKey: ['stats'] })
     queryClient.invalidateQueries({ queryKey: ['photos'] })
@@ -243,6 +261,24 @@ export function PersonPage() {
     onError: (error) => toast.error('Could not update face', (error as Error).message),
   })
 
+  const confirmReview = useMutation({
+    mutationFn: (faceId: number) => api.post(`/api/faces/${faceId}/confirm`, { person_id: personId }),
+    onSuccess: () => {
+      invalidate()
+      toast.success(`Confirmed as ${person?.name ?? 'person'}`)
+    },
+    onError: (error) => toast.error('Could not confirm face', (error as Error).message),
+  })
+
+  const rejectReview = useMutation({
+    mutationFn: (faceId: number) => api.post('/api/faces/reject', { face_ids: [faceId] }),
+    onSuccess: () => {
+      invalidate()
+      toast.info(`Dismissed from ${person?.name ?? 'person'}`)
+    },
+    onError: (error) => toast.error('Could not dismiss face', (error as Error).message),
+  })
+
   const remove = useMutation({
     mutationFn: () => api.delete(`/api/people/${personId}?library_id=${libraryId}`),
     onSuccess: () => {
@@ -285,6 +321,9 @@ export function PersonPage() {
 
   const cover = coverUrl(person)
   const otherPeople = people.filter((item) => item.id !== person.id)
+  const prioritizedPeople = people.filter((item) => (item.priority ?? 0) > 0)
+  const priorityRank = prioritizedPeople.findIndex((item) => item.id === person.id)
+  const topPriorityValue = Math.max(10, ...prioritizedPeople.map((item) => (item.id === person.id ? 0 : (item.priority ?? 0) + 10)))
   const canEditSave = name.trim() !== person.name || color !== person.color || notes !== (person.notes ?? '')
 
   return (
@@ -317,7 +356,21 @@ export function PersonPage() {
             </span>
             <span><strong>{formatNumber(refs.length)}</strong> {refs.length === 1 ? 'reference' : 'references'}</span>
             <span><strong>{formatNumber(faces.length)}</strong> {faces.length === 1 ? 'face' : 'faces'} seen</span>
-            {person.review_face_count ? <span className="person-hero__review">{person.review_face_count} to review</span> : null}
+            {(person.priority ?? 0) > 0 ? (
+              <span className="person-hero__priority">
+                <Star size={11} fill="currentColor" />
+                {priorityRank >= 0 ? `Priority #${priorityRank + 1}` : `Priority (${person.priority})`}
+              </span>
+            ) : null}
+            {reviewTotal > 0 ? (
+              <button
+                type="button"
+                className="person-hero__review"
+                onClick={() => reviewSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+              >
+                {formatNumber(reviewTotal)} to review
+              </button>
+            ) : null}
           </div>
           <div className="person-hero__actions">
             <button
@@ -355,6 +408,84 @@ export function PersonPage() {
 
       <div className="person-layout">
         <main className="person-main">
+          {reviewFaces.length > 0 || (reviewQuery.isLoading && (person.review_face_count ?? 0) > 0) ? (
+            <section className="person-section" ref={reviewSectionRef} id="person-review">
+              <div className="person-section__head">
+                <div>
+                  <h2>In review ({formatNumber(reviewTotal)})</h2>
+                  <p>{plural(reviewTotal, 'borderline face')} for {person.name} — confirm to include in their folder, or reject to clear.</p>
+                </div>
+                <Link className="text-link" to={`/l/${libraryId}/people`}>Full review queue</Link>
+              </div>
+              {reviewQuery.isLoading ? (
+                <Spinner label={`Loading ${person.name}'s review photos…`} />
+              ) : (
+                <>
+                  <div className="review-grid">
+                    {reviewFaces.map((face) => (
+                      <article className="review-face-card" key={face.id}>
+                        <button
+                          type="button"
+                          className="review-face-card__image"
+                          onClick={() => void openFacePhoto(face)}
+                          title="Inspect full photo"
+                        >
+                          {face.photo_id ? (
+                            <img src={`/api/media/photo/${face.photo_id}/thumb/512`} alt="" loading="lazy" />
+                          ) : null}
+                          <span className="review-face-card__crop">
+                            <FaceImage src={face.face_url} name={person.name} color={person.color} size={62} />
+                          </span>
+                        </button>
+                        <div className="review-face-card__body">
+                          <strong>{person.name}</strong>
+                          <span>
+                            {face.match_score != null ? `${Math.round(face.match_score * 100)}% match · ` : ''}
+                            Is this {person.name}?
+                          </span>
+                          <div className="review-face-card__actions">
+                            <button
+                              type="button"
+                              className="btn btn--tiny btn--soft"
+                              disabled={confirmReview.isPending || rejectReview.isPending}
+                              onClick={() => confirmReview.mutate(face.id)}
+                            >
+                              <Check size={12} /> Yes
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn--tiny btn--ghost"
+                              disabled={confirmReview.isPending || rejectReview.isPending}
+                              onClick={() => rejectReview.mutate(face.id)}
+                            >
+                              <X size={12} /> No
+                            </button>
+                          </div>
+                        </div>
+                      </article>
+                    ))}
+                  </div>
+                  {reviewTotal > reviewFaces.length ? (
+                    <div className="review-grid__footer">
+                      <span className="muted-copy">
+                        Showing {formatNumber(reviewFaces.length)} of {formatNumber(reviewTotal)}
+                      </span>
+                      {reviewLimit < 200 ? (
+                        <button
+                          type="button"
+                          className="btn btn--soft btn--small"
+                          onClick={() => setReviewLimit((n) => Math.min(200, n + 48))}
+                        >
+                          Show more
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </>
+              )}
+            </section>
+          ) : null}
+
           <section className="person-section">
             <div className="person-section__head">
               <div>
@@ -506,6 +637,72 @@ export function PersonPage() {
         </main>
 
         <aside className="person-aside">
+          <section className="side-card">
+            <h3><Star size={15} /> Priority</h3>
+            <p className="side-card__copy">
+              Higher-priority people stay at the top of People, Dashboard, and Review queues.
+            </p>
+            <div className="priority-presets">
+              <button
+                type="button"
+                className={priority === 0 ? 'btn btn--primary btn--small' : 'btn btn--soft btn--small'}
+                disabled={update.isPending}
+                onClick={() => { setPriority(0); update.mutate({ priority: 0 }) }}
+              >
+                Normal
+              </button>
+              <button
+                type="button"
+                className={priority > 0 && priority < 100 ? 'btn btn--primary btn--small' : 'btn btn--soft btn--small'}
+                disabled={update.isPending}
+                onClick={() => { setPriority(50); update.mutate({ priority: 50 }) }}
+              >
+                High
+              </button>
+              <button
+                type="button"
+                className={priority >= 100 ? 'btn btn--primary btn--small' : 'btn btn--soft btn--small'}
+                disabled={update.isPending}
+                onClick={() => { setPriority(100); update.mutate({ priority: 100 }) }}
+              >
+                VIP
+              </button>
+            </div>
+            <div className="priority-custom-row">
+              <Field label="Rank score (0 = normal)">
+                <input
+                  type="number"
+                  min={0}
+                  max={9999}
+                  value={priority}
+                  onChange={(event) => setPriority(Math.max(0, Number(event.target.value) || 0))}
+                />
+              </Field>
+              <button
+                type="button"
+                className="btn btn--soft btn--small"
+                disabled={priority === (person.priority ?? 0) || update.isPending}
+                onClick={() => update.mutate({ priority })}
+              >
+                Save
+              </button>
+            </div>
+            {priorityRank !== 0 ? (
+              <button
+                type="button"
+                className="btn btn--ghost btn--small btn--wide"
+                style={{ marginTop: 8 }}
+                disabled={update.isPending}
+                onClick={() => {
+                  setPriority(topPriorityValue)
+                  update.mutate({ priority: topPriorityValue })
+                }}
+              >
+                <ArrowUpToLine size={13} /> Move to #1
+              </button>
+            ) : null}
+          </section>
+
           <section className="side-card">
             <h3><Folder size={15} /> Target folder</h3>
             <p className="side-card__copy">

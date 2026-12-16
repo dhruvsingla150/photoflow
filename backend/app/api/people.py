@@ -14,6 +14,7 @@ from ..schemas import (
     ClusterIgnore,
     FromFaceRef,
     MergePeople,
+    PeoplePriorityRequest,
     PersonAvatarSet,
     PersonCreate,
     PersonFolderAssign,
@@ -33,6 +34,7 @@ from ..services.people_service import (
     merge_people,
     remove_reference,
     schedule_rematch,
+    set_people_priorities,
     set_person_avatar,
     update_person,
 )
@@ -52,8 +54,19 @@ def people(library_id: int):
 @router.post("/libraries/{library_id}/people")
 def create(library_id: int, payload: PersonCreate):
     get_library(library_id)
-    person = create_person(library_id, payload.name, payload.color, payload.threshold)
+    person = create_person(library_id, payload.name, payload.color, payload.threshold, payload.priority)
     return person
+
+
+@router.post("/people/priorities")
+def update_people_priorities(payload: PeoplePriorityRequest, library_id: int | None = None):
+    if library_id is not None:
+        get_library(library_id)
+    updated = set_people_priorities(
+        [item.model_dump() for item in payload.items],
+        library_id=library_id,
+    )
+    return {"ok": True, "people": updated}
 
 
 @router.get("/people/{person_id}")

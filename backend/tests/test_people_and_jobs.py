@@ -230,3 +230,121 @@ def test_person_custom_dp_avatar_selection_and_cleanup(client, make_library, mak
     assert client.post(f"/api/people/{pid}/avatar", json={}).status_code == 200
     reset = client.get(f"/api/people/{pid}").json()
     assert reset["avatar_face_id"] is None and reset["avatar_ref_id"] is None
+
+
+def test_review_faces_endpoint_filters_by_person(client, make_library, make_image):
+    lib_id, root, _ = make_library("ReviewByPerson")
+    p1 = make_image(root / "p1.jpg")
+    p2 = make_image(root / "p2.jpg")
+    ph1 = db.ex(
+        "INSERT INTO photos (library_id, path, rel_path, filename, ext, size, mtime) VALUES (?,?,?,?,?,?,?)",
+        (lib_id, str(p1), "p1.jpg", "p1.jpg", ".jpg", 100, 1.0),
+    )
+    ph2 = db.ex(
+        "INSERT INTO photos (library_id, path, rel_path, filename, ext, size, mtime) VALUES (?,?,?,?,?,?,?)",
+        (lib_id, str(p2), "p2.jpg", "p2.jpg", ".jpg", 100, 1.0),
+    )
+    alice = people_service.create_person(lib_id, "Alice")
+    bob = people_service.create_person(lib_id, "Bob")
+    vec = _unit_vec(42).tobytes()
+    f_alice = db.ex(
+        """INSERT INTO faces (photo_id, x1, y1, x2, y2, det_score, quality, size_px, embedding, person_id, match_score, match_status)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?, 'review')""",
+        (ph1, 0, 0, 10, 10, 0.9, 0.8, 100, vec, alice["id"], 0.49),
+    )
+    db.ex(
+        """INSERT INTO faces (photo_id, x1, y1, x2, y2, det_score, quality, size_px, embedding, person_id, match_score, match_status)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?, 'review')""",
+        (ph2, 0, 0, 10, 10, 0.9, 0.85, 100, vec, bob["id"], 0.47),
+    )
+
+    all_review = client.get(f"/api/libraries/{lib_id}/faces/review").json()
+    assert all_review["total"] == 2
+
+    alice_only = client.get(f"/api/libraries/{lib_id}/faces/review?person_id={alice['id']}").json()
+    assert alice_only["total"] == 1
+    assert alice_only["items"][0]["id"] == f_alice
+    assert abs(alice_only["items"][0]["match_score"] - 0.49) < 1e-6
+
+
+def test_person_priority_ordering_across_people_albums_review_and_clusters(client, make_library, make_image):
+    lib_id, root, _ = make_library("PriorityOrder")
+    img_paths = [make_image(root / f"p{i}.jpg") for i in range(4)]
+    photo_ids = [
+        db.ex(
+            "INSERT INTO photos (library_id, path, rel_path, filename, ext, size, mtime) VALUES (?,?,?,?,?,?,?)",
+            (lib_id, str(p), p.name, p.name, ".jpg", 100, 1.0),
+        )
+        for p in img_paths
+    ]
+
+    crowd = people_service.create_person(lib_id, "Guest")
+    vip = people_service.create_person(lib_id, "VIP")
+    secondary = people_service.create_person(lib_id, "Friend")
+
+    # Give Guest more matched photos (3) than VIP (1), and Friend (2)
+    for pid in photo_ids[:3]:
+        db.ex("INSERT INTO photo_people (photo_id, person_id, score, face_count) VALUES (?,?,0.9,1)", (pid, crowd["id"]))
+    for pid in photo_ids[:2]:
+        db.ex("INSERT INTO photo_people (photo_id, person_id, score, face_count) VALUES (?,?,0.9,1)", (pid, secondary["id"]))
+    db.ex("INSERT INTO photo_people (photo_id, person_id, score, face_count) VALUES (?,?,0.9,1)", (photo_ids[3], vip["id"]))
+
+    # Default ordering puts Guest (3) > Friend (2) > VIP (1)
+    initial_ids = [p["id"] for p in client.get(f"/api/libraries/{lib_id}/people").json()["people"]]
+    assert initial_ids.index(crowd["id"]) < initial_ids.index(vip["id"])
+
+    # Set VIP highest via batch priorities and Friend second via PATCH
+    resp = client.post(
+        f"/api/people/priorities?library_id={lib_id}",
+        json={"items": [{"person_id": vip["id"], "priority": 100}]},
+    )
+    assert resp.status_code == 200
+    assert client.patch(f"/api/people/{secondary['id']}", json={"priority": 40}).status_code == 200
+
+    # People tab & Dashboard albums reflect priority ahead of raw photo count
+    ordered_people = [p["id"] for p in client.get(f"/api/libraries/{lib_id}/people").json()["people"]]
+    assert ordered_people.index(vip["id"]) < ordered_people.index(secondary["id"]) < ordered_people.index(crowd["id"])
+
+    album_people = [p["id"] for p in client.get(f"/api/libraries/{lib_id}/albums").json()["people"]]
+    assert album_people.index(vip["id"]) < album_people.index(secondary["id"]) < album_people.index(crowd["id"])
+
+    # Needs review queue orders VIP's lower-score face ahead of Guest's higher-score face
+    vec = _unit_vec(99).tobytes()
+    db.ex(
+        """INSERT INTO faces (photo_id, x1, y1, x2, y2, det_score, quality, size_px, embedding, person_id, match_score, match_status)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?, 'review')""",
+        (photo_ids[0], 0, 0, 10, 10, 0.9, 0.9, 100, vec, crowd["id"], 0.54),
+    )
+    f_vip_review = db.ex(
+        """INSERT INTO faces (photo_id, x1, y1, x2, y2, det_score, quality, size_px, embedding, person_id, match_score, match_status)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?, 'review')""",
+        (photo_ids[3], 0, 0, 10, 10, 0.9, 0.7, 100, vec, vip["id"], 0.45),
+    )
+    review_items = client.get(f"/api/libraries/{lib_id}/faces/review").json()["items"]
+    assert review_items[0]["id"] == f_vip_review
+
+    # Suggested clusters bubble VIP cluster before a larger unprioritized cluster
+    c_big = db.ex(
+        "INSERT INTO clusters (library_id, size, centroid, suggested_person_id, status) VALUES (?,?,?,?, 'unreviewed')",
+        (lib_id, 25, vec, crowd["id"]),
+    )
+    c_vip = db.ex(
+        "INSERT INTO clusters (library_id, size, centroid, suggested_person_id, status) VALUES (?,?,?,?, 'unreviewed')",
+        (lib_id, 4, vec, vip["id"]),
+    )
+    for cid, pid in ((c_big, photo_ids[0]), (c_big, photo_ids[1]), (c_vip, photo_ids[2]), (c_vip, photo_ids[3])):
+        fid = db.ex(
+            """INSERT INTO faces (photo_id, x1, y1, x2, y2, det_score, quality, size_px, embedding, match_status)
+               VALUES (?,?,?,?,?,?,?,?,?, 'unassigned')""",
+            (pid, 0, 0, 10, 10, 0.9, 0.8, 100, vec),
+        )
+        db.ex("INSERT INTO cluster_faces (cluster_id, face_id) VALUES (?,?)", (cid, fid))
+    cluster_ids = [c["id"] for c in client.get(f"/api/libraries/{lib_id}/clusters").json()["clusters"]]
+    assert cluster_ids.index(c_vip) < cluster_ids.index(c_big)
+
+    # Merging a high-priority person into another preserves the higher priority
+    merged = client.post(
+        "/api/people/merge",
+        json={"source_id": vip["id"], "target_id": crowd["id"]},
+    ).json()
+    assert merged["priority"] == 100

@@ -2,10 +2,14 @@ import { useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  ArrowLeft,
   ArrowRight,
+  ArrowUpDown,
+  ArrowUpToLine,
   Check,
   ScanFace,
   Sparkles,
+  Star,
   UserPlus,
   Users,
   X,
@@ -40,6 +44,7 @@ export function PeoplePage() {
   const [name, setName] = useState('')
   const [activeCluster, setActiveCluster] = useState<Cluster | null>(null)
   const [ignoreCluster, setIgnoreCluster] = useState<Cluster | null>(null)
+  const [priorityMode, setPriorityMode] = useState(false)
 
   const peopleQuery = useQuery({
     queryKey: ['people', libraryId],
@@ -128,6 +133,62 @@ export function PeoplePage() {
     onError: (error) => toast.error('Could not dismiss face', (error as Error).message),
   })
 
+  const savePriorities = useMutation({
+    mutationFn: (items: { person_id: number; priority: number }[]) =>
+      api.post(`/api/people/priorities?library_id=${libraryId}`, { items }),
+    onSuccess: () => {
+      invalidatePeople()
+    },
+    onError: (error) => toast.error('Could not update priority', (error as Error).message),
+  })
+
+  const prioritizedPeople = people.filter((p) => (p.priority ?? 0) > 0)
+
+  const commitPriorityList = (nextOrdered: Person[], clearedIds: number[] = []) => {
+    const items = [
+      ...nextOrdered.map((p, idx) => ({
+        person_id: p.id,
+        priority: (nextOrdered.length - idx) * 10,
+      })),
+      ...clearedIds.map((pid) => ({ person_id: pid, priority: 0 })),
+    ]
+    savePriorities.mutate(items)
+  }
+
+  const togglePin = (person: Person) => {
+    const isPinned = (person.priority ?? 0) > 0
+    if (isPinned) {
+      const remaining = prioritizedPeople.filter((p) => p.id !== person.id)
+      commitPriorityList(remaining, [person.id])
+      toast.info(`${person.name} returned to standard order`)
+      return
+    }
+    commitPriorityList([...prioritizedPeople, person])
+    toast.success(`${person.name} prioritized`)
+  }
+
+  const movePriority = (person: Person, direction: 'top' | 'up' | 'down') => {
+    const idx = prioritizedPeople.findIndex((p) => p.id === person.id)
+    if (idx === -1) {
+      if (direction === 'top' || direction === 'up') {
+        commitPriorityList([person, ...prioritizedPeople])
+      }
+      return
+    }
+    const next = [...prioritizedPeople]
+    if (direction === 'top') {
+      next.splice(idx, 1)
+      next.unshift(person)
+    } else if (direction === 'up' && idx > 0) {
+      ;[next[idx - 1], next[idx]] = [next[idx], next[idx - 1]]
+    } else if (direction === 'down' && idx < next.length - 1) {
+      ;[next[idx + 1], next[idx]] = [next[idx], next[idx + 1]]
+    } else {
+      return
+    }
+    commitPriorityList(next)
+  }
+
   const activeSuggestion = activeCluster?.suggestion
   const [assignMode, setAssignMode] = useState<'existing' | 'new'>('existing')
   const [assignPerson, setAssignPerson] = useState('')
@@ -155,9 +216,20 @@ export function PeoplePage() {
         title="The people in your story"
         description="People profiles and references are shared across all your folders — name someone once and PhotoFlow recognizes them everywhere."
         actions={
-          <button className="btn btn--primary" onClick={() => setAddOpen(true)}>
-            <UserPlus size={16} /> Add person
-          </button>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            {tab === 'people' && people.length > 0 ? (
+              <button
+                type="button"
+                className={priorityMode ? 'btn btn--primary' : 'btn btn--soft'}
+                onClick={() => setPriorityMode((v) => !v)}
+              >
+                <ArrowUpDown size={15} /> {priorityMode ? 'Done prioritizing' : 'Set priority'}
+              </button>
+            ) : null}
+            <button className="btn btn--primary" onClick={() => setAddOpen(true)}>
+              <UserPlus size={16} /> Add person
+            </button>
+          </div>
         }
       />
 
@@ -185,39 +257,116 @@ export function PeoplePage() {
             {Array.from({ length: 8 }).map((_, index) => <span className="person-tile person-tile--skeleton" key={index} />)}
           </div>
         ) : people.length ? (
-          <div className="people-grid">
-            {people.map((person) => (
-              <Link to={`/l/${libraryId}/people/${person.id}`} className="person-tile" key={person.id}>
-                <span className="person-tile__cover" style={{ background: `linear-gradient(160deg, ${person.color}33, ${person.color}0a)` }}>
-                  <span className="person-tile__ring" style={{ borderColor: `${person.color}66` }}>
-                    <FaceImage
-                      src={coverUrl(person)}
-                      name={person.name}
-                      color={person.color}
-                      size={124}
-                      rounded={false}
-                    />
-                  </span>
-                  {person.review_face_count ? <span className="person-tile__review">{person.review_face_count} to review</span> : null}
+          <>
+            {priorityMode ? (
+              <div className="priority-banner">
+                <span>
+                  <Star size={14} />
+                  <strong>Priority order</strong> — Starred people stay at the top across People, Dashboard, Needs review, and Suggested groups.
                 </span>
-                <span className="person-tile__body">
-                  <strong>{person.name}</strong>
-                  <span>{plural(person.photo_count, 'photo')}</span>
-                  <em>
-                    {person.mapped_folders?.length
-                      ? `Folder: ${person.mapped_folders.map((m) => m.name).join(', ')}`
-                      : (person.ref_count ? `${person.ref_count} reference${person.ref_count === 1 ? '' : 's'}` : 'No references yet')}
-                  </em>
-                </span>
-                <span className="person-tile__arrow"><ArrowRight size={15} /></span>
-              </Link>
-            ))}
-            <button className="person-tile person-tile--add" onClick={() => setAddOpen(true)}>
-              <span><UserPlus size={22} /></span>
-              <strong>Add a person</strong>
-              <em>Give a face a name</em>
-            </button>
-          </div>
+                <button type="button" className="btn btn--tiny btn--soft" onClick={() => setPriorityMode(false)}>
+                  <Check size={12} /> Done
+                </button>
+              </div>
+            ) : null}
+            <div className={`people-grid${priorityMode ? ' is-prioritizing' : ''}`}>
+              {people.map((person) => {
+                const prioIdx = prioritizedPeople.findIndex((p) => p.id === person.id)
+                const isPinned = prioIdx >= 0
+                return (
+                  <article className={`person-tile${isPinned ? ' is-priority' : ''}`} key={person.id}>
+                    <button
+                      type="button"
+                      className={`person-tile__pin${isPinned ? ' is-active' : ''}`}
+                      disabled={savePriorities.isPending}
+                      onClick={() => togglePin(person)}
+                      title={isPinned ? 'Remove priority' : 'Prioritize person'}
+                      aria-label={isPinned ? `Remove priority from ${person.name}` : `Prioritize ${person.name}`}
+                    >
+                      <Star size={11} fill={isPinned ? 'currentColor' : 'none'} />
+                      {isPinned ? `#${prioIdx + 1}` : 'Pin'}
+                    </button>
+                    <Link to={`/l/${libraryId}/people/${person.id}`} className="person-tile__link">
+                      <span className="person-tile__cover" style={{ background: `linear-gradient(160deg, ${person.color}33, ${person.color}0a)` }}>
+                        <span className="person-tile__ring" style={{ borderColor: `${person.color}66` }}>
+                          <FaceImage
+                            src={coverUrl(person)}
+                            name={person.name}
+                            color={person.color}
+                            size={124}
+                            rounded={false}
+                          />
+                        </span>
+                        {person.review_face_count ? <span className="person-tile__review">{person.review_face_count} to review</span> : null}
+                      </span>
+                      <span className="person-tile__body">
+                        <strong>{person.name}</strong>
+                        <span>{plural(person.photo_count, 'photo')}</span>
+                        <em>
+                          {person.mapped_folders?.length
+                            ? `Folder: ${person.mapped_folders.map((m) => m.name).join(', ')}`
+                            : (person.ref_count ? `${person.ref_count} reference${person.ref_count === 1 ? '' : 's'}` : 'No references yet')}
+                        </em>
+                      </span>
+                      <span className="person-tile__arrow"><ArrowRight size={15} /></span>
+                    </Link>
+                    {priorityMode ? (
+                      <div className="person-tile__priority-bar">
+                        <div className="person-tile__priority-btns">
+                          <button
+                            type="button"
+                            className="btn btn--tiny btn--soft"
+                            disabled={savePriorities.isPending || prioIdx === 0}
+                            onClick={() => movePriority(person, 'top')}
+                            title="Move to #1"
+                          >
+                            <ArrowUpToLine size={11} /> Top
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn--tiny btn--ghost"
+                            disabled={savePriorities.isPending || prioIdx <= 0}
+                            onClick={() => movePriority(person, 'up')}
+                            title="Move higher"
+                            aria-label={`Move ${person.name} higher`}
+                          >
+                            <ArrowLeft size={11} />
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn--tiny btn--ghost"
+                            disabled={savePriorities.isPending || !isPinned || prioIdx >= prioritizedPeople.length - 1}
+                            onClick={() => movePriority(person, 'down')}
+                            title="Move lower"
+                            aria-label={`Move ${person.name} lower`}
+                          >
+                            <ArrowRight size={11} />
+                          </button>
+                        </div>
+                        {isPinned ? (
+                          <button
+                            type="button"
+                            className="btn btn--tiny btn--ghost"
+                            disabled={savePriorities.isPending}
+                            onClick={() => togglePin(person)}
+                            title="Clear priority"
+                            aria-label={`Clear priority for ${person.name}`}
+                          >
+                            <X size={11} />
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </article>
+                )
+              })}
+              <button className="person-tile person-tile--add" onClick={() => setAddOpen(true)}>
+                <span><UserPlus size={22} /></span>
+                <strong>Add a person</strong>
+                <em>Give a face a name</em>
+              </button>
+            </div>
+          </>
         ) : (
           <EmptyState
             icon={ScanFace}
@@ -426,7 +575,11 @@ export function PeoplePage() {
               <Field label="Person">
                 <select value={assignPerson} onChange={(event) => setAssignPerson(event.target.value)}>
                   <option value="">Choose a person…</option>
-                  {people.map((person) => <option key={person.id} value={person.id}>{person.name}</option>)}
+                  {people.map((person) => (
+                    <option key={person.id} value={person.id}>
+                      {(person.priority ?? 0) > 0 ? `★ ${person.name}` : person.name}
+                    </option>
+                  ))}
                 </select>
               </Field>
             ) : (

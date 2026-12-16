@@ -46,12 +46,16 @@ def list_clusters(library_id: int, status: str = "open", limit: int = 40, offset
         f"SELECT COUNT(*) FROM clusters c WHERE c.library_id=? AND {where}", params, default=0
     )
     clusters = db.q(
-        f"""SELECT c.* FROM clusters c WHERE c.library_id=? AND {where}
-            ORDER BY c.size DESC, c.id LIMIT ? OFFSET ?""",
+        f"""SELECT c.*, COALESCE(pe.priority, 0) AS person_priority
+            FROM clusters c
+            LEFT JOIN people pe ON pe.id=c.suggested_person_id
+            WHERE c.library_id=? AND {where}
+            ORDER BY person_priority DESC, c.size DESC, c.id LIMIT ? OFFSET ?""",
         params + [limit, offset],
     )
     for cluster in clusters:
         cluster.pop("centroid", None)
+        cluster.pop("person_priority", None)
         faces = db.q(
             """SELECT f.id, f.quality, f.person_id, f.match_status, f.crop_path
                FROM cluster_faces cf JOIN faces f ON f.id=cf.face_id

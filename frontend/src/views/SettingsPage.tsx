@@ -42,11 +42,12 @@ import {
 } from '../components/ui'
 
 const analysisModes: { value: string; label: string; blurb: string }[] = [
-  { value: 'full', label: 'Full analysis', blurb: 'Scan new files, faces, moments, duplicates and matching.' },
+  { value: 'past', label: 'Past mode (faces only)', blurb: 'Fast Thailand/WhatsApp style: quick path discovery, single-pass faces, cluster & match people. No SigLIP, YOLO, or upfront thumbs.' },
+  { value: 'full', label: 'Full analysis', blurb: 'Scan new files, faces, people, bodies, SigLIP moments and duplicates.' },
   { value: 'scan', label: 'Scan for new photos', blurb: 'Only find new or changed files.' },
   { value: 'faces', label: 'Faces & rematch', blurb: 'Detect faces, cluster unknowns and re-match people.' },
   { value: 'semantics', label: 'Moments', blurb: 'Re-score semantic categories with SigLIP.' },
-  { value: 'duplicates', label: 'Duplicates', blurb: 'Rebuild exact, near and burst groups.' },
+  { value: 'duplicates', label: 'Duplicates', blurb: 'Scan new files and build exact, near and burst duplicate groups (no faces/SigLIP).' },
   { value: 'clusters', label: 'Cluster faces', blurb: 'Re-run DBSCAN on unassigned faces.' },
   { value: 'match', label: 'Rematch people', blurb: 'Apply reference photos and thresholds again.' },
   { value: 'tags', label: 'Retag moments', blurb: 'Re-assign photos to enabled categories.' },
@@ -75,7 +76,9 @@ export function SettingsPage() {
   const [pickerTarget, setPickerTarget] = useState<'root' | 'output' | null>(null)
   const [deleteOpen, setDeleteOpen] = useState(false)
   const [resetModalOpen, setResetModalOpen] = useState(false)
-  const [analysisMode, setAnalysisMode] = useState('full')
+  const [analysisMode, setAnalysisMode] = useState(
+    library.settings.analysis_mode === 'past' ? 'past' : 'full',
+  )
   const [advancedOpen, setAdvancedOpen] = useState(false)
 
   useEffect(() => {
@@ -83,6 +86,7 @@ export function SettingsPage() {
     setRootPath(library.root_path)
     setOutputDir(library.output_dir)
     setForm({ ...library.settings })
+    setAnalysisMode(library.settings.analysis_mode === 'past' ? 'past' : 'full')
   }, [library.id, library.name, library.root_path, library.output_dir, library.settings])
 
   const subfoldersQuery = useQuery({
@@ -310,13 +314,14 @@ export function SettingsPage() {
             </div>
             <div className="settings-grid">
               <div className="settings-row">
-                <Field label="Analysis speed" hint="Thorough enables full face, body and visual scene recognition.">
+                <Field label="Analysis speed" hint="Past mode runs simple face-only sorting like your Thailand/WhatsApp scripts (no SigLIP or YOLO).">
                   <select
                     value={form.analysis_mode}
                     onChange={(event) => update('analysis_mode', event.target.value as LibrarySettings['analysis_mode'])}
                   >
-                    <option value="thorough">Thorough — best accuracy</option>
-                    <option value="fast">Fast — quicker passes</option>
+                    <option value="past">Past mode — fast faces &amp; people only</option>
+                    <option value="fast">Fast — quicker faces + moments &amp; duplicates</option>
+                    <option value="thorough">Thorough — multi-pass faces, YOLO &amp; SigLIP</option>
                   </select>
                 </Field>
               </div>

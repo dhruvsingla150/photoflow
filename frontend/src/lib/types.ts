@@ -17,7 +17,7 @@ export interface Job {
 }
 
 export interface LibrarySettings {
-  analysis_mode: 'thorough' | 'fast'
+  analysis_mode: 'past' | 'thorough' | 'fast'
   det_thresh: number
   match_threshold: number
   match_margin: number
@@ -121,6 +121,7 @@ export interface Face {
   photo_id: number | null
   photo_thumb_url: string | null
   match_status: string | null
+  match_score?: number | null
   person_id: number | null
   candidate_name: string | null
   candidate_color: string | null
@@ -180,6 +181,7 @@ export interface Person {
   color: string
   threshold: number | null
   notes: string | null
+  priority?: number
   is_ignored: number
   photo_count: number
   total_photo_count?: number
@@ -253,6 +255,7 @@ export interface PersonCard {
   id: number
   name: string
   color: string
+  priority?: number
   count: number
   cover_face_ids: number[]
   cover_ref_ids?: number[]

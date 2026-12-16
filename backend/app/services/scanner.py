@@ -133,7 +133,12 @@ def list_subfolders(root: Path, max_depth: int = 2) -> list[dict]:
     return out
 
 
-def _process_one(path: Path, root: Path, stop_event: threading.Event | None = None) -> dict:
+def _process_one(
+    path: Path,
+    root: Path,
+    stop_event: threading.Event | None = None,
+    lightweight: bool = False,
+) -> dict:
     if stop_event is not None and stop_event.is_set():
         return {"skipped": True, "path": str(path)}
     rel = str(path.relative_to(root))
@@ -148,13 +153,19 @@ def _process_one(path: Path, root: Path, stop_event: threading.Event | None = No
         "error": None,
     }
     try:
-        sha = sha256_file(path)
+        result.update(summarize_image_meta(path))
         if stop_event is not None and stop_event.is_set():
             return {"skipped": True, "path": str(path)}
-        result["sha256"] = sha
-        result.update(summarize_image_meta(path))
-        cache = generate_cache_images(path, sha)
-        result.update(cache)
+        if lightweight:
+            # Past mode skips full-file hashing and upfront thumbnail/pHash generation;
+            # thumbnails and sha256 are computed lazily if viewed or scanned for duplicates.
+            result["sha256"] = None
+        else:
+            sha = sha256_file(path)
+            if stop_event is not None and stop_event.is_set():
+                return {"skipped": True, "path": str(path)}
+            result["sha256"] = sha
+            result.update(generate_cache_images(path, sha))
         result["analysis_status"] = "indexed"
     except Exception as exc:
         result["analysis_status"] = "error"
@@ -163,7 +174,7 @@ def _process_one(path: Path, root: Path, stop_event: threading.Event | None = No
     return result
 
 
-def scan_library(ctx, library_id: int) -> dict:
+def scan_library(ctx, library_id: int, lightweight: bool = False) -> dict:
     lib = db.q1("SELECT * FROM libraries WHERE id=?", (library_id,))
     if not lib:
         raise ValueError("library not found")
@@ -188,7 +199,8 @@ def scan_library(ctx, library_id: int) -> dict:
     discovered_total = len(all_images)
 
     existing_rows = db.q(
-        "SELECT id, path, size, mtime, is_missing, analysis_status FROM photos WHERE library_id=?",
+        """SELECT id, path, size, mtime, is_missing, analysis_status, sha256, phash, thumb_512
+           FROM photos WHERE library_id=?""",
         (library_id,),
     )
     existing = {row["path"]: row for row in existing_rows}
@@ -226,15 +238,17 @@ def scan_library(ctx, library_id: int) -> dict:
         p_str = str(path)
         prior = existing.get(p_str)
         if prior and prior["is_missing"] == 0 and prior["analysis_status"] != "error":
-            try:
-                st = path.stat()
-                if abs(float(prior["mtime"]) - float(st.st_mtime)) < 0.001 and int(prior["size"]) == int(st.st_size):
-                    seen_paths.add(p_str)
-                    processed += 1
-                    skipped_unchanged += 1
-                    continue
-            except OSError:
-                pass
+            has_full_index = bool(prior["sha256"] and prior["phash"] and prior["thumb_512"])
+            if lightweight or has_full_index:
+                try:
+                    st = path.stat()
+                    if abs(float(prior["mtime"]) - float(st.st_mtime)) < 0.001 and int(prior["size"]) == int(st.st_size):
+                        seen_paths.add(p_str)
+                        processed += 1
+                        skipped_unchanged += 1
+                        continue
+                except OSError:
+                    pass
         to_process.append(path)
 
     if skipped_unchanged:
@@ -243,8 +257,13 @@ def scan_library(ctx, library_id: int) -> dict:
     stop_event = threading.Event()
     cancelled = False
     if to_process:
-        pool = ThreadPoolExecutor(max_workers=4)
-        futures = {pool.submit(_process_one, path, root, stop_event): path for path in to_process}
+        workers = min(8, max(4, os.cpu_count() or 4))
+        pool = ThreadPoolExecutor(max_workers=workers)
+        futures = {pool.submit(_process_one, path, root, stop_event, lightweight): path for path in to_process}
+        conn = db.connect()
+        pending_commits = 0
+        commit_interval = 250 if lightweight else 100
+        scan_label = "Discovering files" if lightweight else "Indexing photos"
         try:
             for fut in as_completed(futures):
                 ctx.check_cancel()
@@ -267,24 +286,35 @@ def scan_library(ctx, library_id: int) -> dict:
                     res.get("analysis_status", "indexed"), res.get("error"),
                 ]
                 if prior:
-                    db.ex(
+                    conn.execute(
                         f"UPDATE photos SET {', '.join(c + '=?' for c in cols[1:])}, is_missing=0, updated_at=datetime('now') WHERE id=?",
                         vals[1:] + [prior["id"]],
                     )
                     updated_count += 1
                 else:
-                    db.ex(
+                    conn.execute(
                         f"INSERT INTO photos ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
                         vals,
                     )
                     new_count += 1
+                pending_commits += 1
+                if pending_commits >= commit_interval:
+                    conn.commit()
+                    pending_commits = 0
                 if res.get("analysis_status") == "error":
                     error_count += 1
                     log.warning("Indexing error for %s: %s", res["path"], res.get("error"))
-                ctx.progress(processed, total, f"Indexing photos · {processed:,}/{total:,}")
+                ctx.progress(processed, total, f"{scan_label} · {processed:,}/{total:,}")
+            if pending_commits:
+                conn.commit()
         except BaseException:
             cancelled = True
             stop_event.set()
+            if pending_commits:
+                try:
+                    conn.commit()
+                except Exception:
+                    pass
             for pending in futures:
                 pending.cancel()
             raise

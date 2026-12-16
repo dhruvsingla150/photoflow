@@ -153,19 +153,48 @@ def load_image_rgb(path: Path, max_side: int | None = None) -> Image.Image:
     return img
 
 
+def load_face_bgr(path: Path, max_side: int | None = None) -> tuple[np.ndarray, float]:
+    """Decode an image directly to BGR with EXIF orientation, optionally capping max_side."""
+    import cv2
+
+    arr = None
+    if path.suffix.lower() not in {".gif", ".webp", ".heic", ".heif", ".avif"}:
+        arr = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    if arr is None:
+        img_rgb = load_image_rgb(path)
+        arr = cv2.cvtColor(np.asarray(img_rgb), cv2.COLOR_RGB2BGR)
+        img_rgb.close()
+    h, w = arr.shape[:2]
+    scale = 1.0
+    if max_side and max(w, h) > max_side:
+        scale = float(max_side) / float(max(w, h))
+        arr = cv2.resize(
+            arr,
+            (max(1, int(w * scale)), max(1, int(h * scale))),
+            interpolation=cv2.INTER_AREA,
+        )
+    return arr, scale
+
+
 def make_thumbnail(img: Image.Image, size: int, quality: int = 82) -> Image.Image:
     img = _to_srgb(img)
     img.thumbnail((size, size), Image.LANCZOS)
     return img
 
 
-def save_jpeg(img: Image.Image, dest: Path, quality: int = 82) -> None:
+def save_jpeg(
+    img: Image.Image,
+    dest: Path,
+    quality: int = 82,
+    optimize: bool = False,
+    progressive: bool = False,
+) -> None:
     import os
     import threading
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(dest.name + f".{os.getpid()}.{threading.get_ident()}.tmp")
-    img.save(tmp, "JPEG", quality=quality, optimize=True, progressive=True)
+    img.save(tmp, "JPEG", quality=quality, optimize=optimize, progressive=progressive)
     tmp.replace(dest)
 
 
@@ -177,16 +206,17 @@ def preview_path(sha: str) -> Path:
     return PREVIEW_DIR / sha[:2] / f"{sha}.jpg"
 
 
-def generate_cache_images(path: Path, sha: str, thumb_quality: int = 82, draft_side: int = 1024) -> dict:
+def generate_cache_images(path: Path, sha: str, thumb_quality: int = 82, draft_side: int = 512) -> dict:
     img = load_pil(path, draft_side=draft_side * 2)
     icc = img.info.get("icc_profile")
     rgb = _to_srgb(img) if icc else (img.convert("RGB") if img.mode != "RGB" else img)
     out = {}
     for size, q, key in ((512, thumb_quality, "thumb_512"), (128, 70, "thumb_128")):
-        t = rgb.copy()
-        t.thumbnail((size, size), Image.LANCZOS)
         dest = thumb_path(sha, size)
-        save_jpeg(t, dest, q)
+        if not dest.is_file():
+            t = rgb.copy()
+            t.thumbnail((size, size), Image.LANCZOS)
+            save_jpeg(t, dest, q)
         out[key] = str(dest.relative_to(CACHE_DIR))
     gray_small = rgb.convert("L")
     gray_small.thumbnail((256, 256), Image.BILINEAR)

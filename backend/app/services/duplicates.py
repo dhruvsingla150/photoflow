@@ -222,6 +222,8 @@ def compute_duplicates(ctx, library_id: int, start: float = 0.0, end: float = 1.
 
     saved_total = 0
     ctx.progress(0, max(1, len(group_records)), "Creating cleanup groups")
+    conn = db.connect()
+    pending_commits = 0
     for index, record in enumerate(group_records):
         ctx.check_cancel()
         members = [by_id[i] for i in record["ids"]]
@@ -230,18 +232,25 @@ def compute_duplicates(ctx, library_id: int, start: float = 0.0, end: float = 1.
         candidates = ranked[1:]
         saved = sum(int(p["size"] or 0) for p in candidates)
         saved_total += saved
-        group_id = db.ex(
+        cur = conn.execute(
             """INSERT INTO duplicate_groups (library_id, kind, member_count, recommended_photo_id,
                bytes_saved, status) VALUES (?,?,?,?,?, 'open')""",
             (library_id, record["kind"], len(members), keep["id"], saved),
         )
+        group_id = int(cur.lastrowid or 0)
         for member in members:
             status = "keep" if member["id"] == keep["id"] else "candidate"
-            db.ex(
+            conn.execute(
                 "UPDATE photos SET duplicate_group_id=?, dupe_status=? WHERE id=?",
                 (group_id, status, member["id"]),
             )
+        pending_commits += 1
+        if pending_commits >= 100:
+            conn.commit()
+            pending_commits = 0
         ctx.progress(index + 1, len(group_records), f"Cleanup groups · {index + 1:,}/{len(group_records):,}")
+    if pending_commits:
+        conn.commit()
     kind_counts = {
         k: sum(1 for g in group_records if g["kind"] == k)
         for k in ("exact", "near", "burst")

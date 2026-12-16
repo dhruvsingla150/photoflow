@@ -1,24 +1,30 @@
 import { useEffect, useMemo, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Check,
   Copy,
+  FolderOpen,
+  FolderSearch,
   Layers,
   MoveRight,
+  RefreshCw,
   ShieldCheck,
   Sparkles,
   Trash2,
   X,
 } from 'lucide-react'
 import { api, qs } from '../lib/api'
-import { useLibrary } from '../lib/context'
+import { useJob, useLibrary } from '../lib/context'
 import { useToast } from '../lib/toast'
-import type { DuplicateGroup, PhotoItem } from '../lib/types'
+import type { DuplicateGroup, LibrarySummary, PhotoItem } from '../lib/types'
 import { formatBytes, formatShortDate, plural } from '../lib/format'
+import { FolderPicker } from '../components/FolderPicker'
 import { PhotoLightbox } from '../components/PhotoLightbox'
 import {
   ConfirmDialog,
   EmptyState,
+  Modal,
   PageHeader,
   Segmented,
   Spinner,
@@ -42,7 +48,9 @@ const kindCopy: Record<string, { label: string; blurb: string }> = {
 }
 
 export function CleanupPage() {
-  const { libraryId, stats } = useLibrary()
+  const { libraryId, library, stats } = useLibrary()
+  const { job } = useJob()
+  const navigate = useNavigate()
   const queryClient = useQueryClient()
   const toast = useToast()
   const [kind, setKind] = useState<Kind>('all')
@@ -52,6 +60,9 @@ export function CleanupPage() {
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [ignoreTarget, setIgnoreTarget] = useState<DuplicateGroup | null>(null)
   const [lightbox, setLightbox] = useState<{ photos: PhotoItem[]; index: number } | null>(null)
+  const [scanFolderOpen, setScanFolderOpen] = useState(false)
+  const [folderPath, setFolderPath] = useState('')
+  const [pickerOpen, setPickerOpen] = useState(false)
 
   const dupesQuery = useQuery({
     queryKey: ['duplicates', libraryId, kind, status],
@@ -113,6 +124,38 @@ export function CleanupPage() {
     onError: (error) => toast.error('Could not start cleanup', (error as Error).message),
   })
 
+  const scanCurrent = useMutation({
+    mutationFn: () => api.post(`/api/libraries/${libraryId}/duplicates/scan`),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['active-job', libraryId] })
+      toast.info('Duplicate scan started', 'Scanning files and grouping exact, near & burst copies.')
+    },
+    onError: (error) => toast.error('Could not start duplicate scan', (error as Error).message),
+  })
+
+  const scanFolder = useMutation({
+    mutationFn: (path: string) =>
+      api.post<{ library: LibrarySummary; created: boolean }>('/api/duplicates/scan-folder', {
+        folder_path: path.trim(),
+      }),
+    onSuccess: (data) => {
+      setScanFolderOpen(false)
+      setFolderPath('')
+      queryClient.invalidateQueries({ queryKey: ['libraries'] })
+      queryClient.invalidateQueries({ queryKey: ['active-job', data.library.id] })
+      queryClient.invalidateQueries({ queryKey: ['duplicates'] })
+      queryClient.invalidateQueries({ queryKey: ['stats'] })
+      toast.info(
+        'Duplicate scan started',
+        `Checking ${data.library.name} for duplicates (no faces or SigLIP).`,
+      )
+      if (data.library.id !== libraryId) {
+        navigate(`/l/${data.library.id}/cleanup`)
+      }
+    },
+    onError: (error) => toast.error('Could not scan folder', (error as Error).message),
+  })
+
   const toggleGroup = (groupId: number) => {
     setSelected((current) => {
       const next = new Set(current)
@@ -141,11 +184,28 @@ export function CleanupPage() {
         title="Tidy duplicate photos"
         description="PhotoFlow spots exact copies, near-identical shots, and bursts. Your selected keepers always stay put — extras move safely into a cleanup folder with full undo."
         actions={
-          openGroups.length ? (
-            <button className="btn btn--soft" onClick={selectAll}>
-              <Check size={15} /> {allSelected ? 'Clear selection' : 'Select all'}
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+            <button
+              className="btn btn--soft"
+              onClick={() => scanCurrent.mutate()}
+              disabled={scanCurrent.isPending || Boolean(job)}
+            >
+              {scanCurrent.isPending ? <Spinner size={15} /> : <RefreshCw size={15} />}
+              Compute duplicates
             </button>
-          ) : null
+            <button
+              className="btn btn--ghost"
+              onClick={() => setScanFolderOpen(true)}
+              disabled={scanFolder.isPending}
+            >
+              <FolderSearch size={15} /> Scan another folder…
+            </button>
+            {openGroups.length ? (
+              <button className="btn btn--soft" onClick={selectAll}>
+                <Check size={15} /> {allSelected ? 'Clear selection' : 'Select all'}
+              </button>
+            ) : null}
+          </div>
         }
       />
 
@@ -284,10 +344,31 @@ export function CleanupPage() {
           }
           body={
             status === 'open'
-              ? 'No duplicate groups here. Run an analysis again after adding photos.'
+              ? 'No duplicate groups here yet. Run Compute duplicates on this library or point to any folder on disk.'
               : status === 'cleaned'
                 ? 'Once you move duplicates, their groups appear here with a full trail.'
                 : 'Ignored groups stay exactly where they are and won’t be suggested again.'
+          }
+          action={
+            status === 'open' ? (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, justifyContent: 'center' }}>
+                <button
+                  className="btn btn--primary"
+                  onClick={() => scanCurrent.mutate()}
+                  disabled={scanCurrent.isPending || Boolean(job)}
+                >
+                  {scanCurrent.isPending ? <Spinner size={15} /> : <RefreshCw size={15} />}
+                  Compute duplicates
+                </button>
+                <button
+                  className="btn btn--soft"
+                  onClick={() => setScanFolderOpen(true)}
+                  disabled={scanFolder.isPending}
+                >
+                  <FolderSearch size={15} /> Point to another folder
+                </button>
+              </div>
+            ) : undefined
           }
         />
       )}
@@ -350,6 +431,57 @@ export function CleanupPage() {
           libraryId={libraryId}
         />
       ) : null}
+
+      <Modal
+        open={scanFolderOpen}
+        onClose={() => setScanFolderOpen(false)}
+        title="Find duplicates in any folder"
+        description="Point PhotoFlow to any folder or repository on disk. It scans files and finds exact, similar, and burst duplicates without running face detection or SigLIP."
+        size="md"
+        footer={
+          <>
+            <button className="btn btn--ghost" onClick={() => setScanFolderOpen(false)} disabled={scanFolder.isPending}>
+              Cancel
+            </button>
+            <button
+              className="btn btn--primary"
+              disabled={!folderPath.trim() || scanFolder.isPending}
+              onClick={() => scanFolder.mutate(folderPath)}
+            >
+              {scanFolder.isPending ? <Spinner size={15} /> : <FolderSearch size={15} />}
+              Scan for duplicates
+            </button>
+          </>
+        }
+      >
+        <label className="field">
+          <span className="field__label">Folder path</span>
+          <div className="input-with-button">
+            <input
+              value={folderPath}
+              placeholder="/home/you/Pictures/folder"
+              onChange={(event) => setFolderPath(event.target.value)}
+              spellCheck={false}
+            />
+            <button type="button" className="btn btn--soft btn--small" onClick={() => setPickerOpen(true)}>
+              <FolderOpen size={15} /> Browse
+            </button>
+          </div>
+          <span className="field__hint">Leaves original files untouched until you choose to move extras.</span>
+        </label>
+      </Modal>
+
+      <FolderPicker
+        open={pickerOpen}
+        onClose={() => setPickerOpen(false)}
+        initialPath={folderPath || library.root_path}
+        title="Choose folder to scan for duplicates"
+        description="Subfolders are scanned recursively for exact, near-duplicate, and burst images."
+        onSelect={(path) => {
+          setFolderPath(path)
+          setPickerOpen(false)
+        }}
+      />
     </div>
   )
 }

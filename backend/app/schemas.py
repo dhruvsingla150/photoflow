@@ -34,6 +34,7 @@ class PersonCreate(BaseModel):
     name: str
     color: str | None = None
     threshold: float | None = None
+    priority: int = 0
 
 
 class PersonPatch(BaseModel):
@@ -41,7 +42,17 @@ class PersonPatch(BaseModel):
     color: str | None = None
     threshold: float | None = None
     notes: str | None = None
+    priority: int | None = None
     is_ignored: bool | None = None
+
+
+class PersonPriorityItem(BaseModel):
+    person_id: int
+    priority: int
+
+
+class PeoplePriorityRequest(BaseModel):
+    items: list[PersonPriorityItem]
 
 
 class PersonAvatarSet(BaseModel):
@@ -168,6 +179,11 @@ class PersonFolderAssign(BaseModel):
 
 class DuplicateMoveRequest(BaseModel):
     group_ids: list[int] | None = None
+
+
+class DuplicateFolderScanRequest(BaseModel):
+    folder_path: str
+    name: str | None = None
 
 
 class DuplicateGroupPatch(BaseModel):

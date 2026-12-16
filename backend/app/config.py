@@ -24,6 +24,10 @@ FRONTEND_DIST = BASE_DIR / "frontend" / "dist"
 FACE_MODEL_NAME = "antelopev2"
 FACE_DET_SIZE = 1024
 FACE_DET_THRESH = 0.5
+PAST_FACE_DET_SIZE = 800
+PAST_FACE_MAX_SIDE = 1600
+FAST_FACE_DET_SIZE = 800
+FAST_FACE_MAX_SIDE = 1600
 
 CLIP_MODEL_NAME = os.environ.get("PHOTOFLOW_CLIP_MODEL", "google/siglip-so400m-patch14-384")
 CLIP_BATCH_SIZE = int(os.environ.get("PHOTOFLOW_CLIP_BATCH", "8"))
@@ -46,7 +50,7 @@ AUDIO_EXTENSIONS = {".mp3", ".m4a", ".aac", ".amr", ".opus", ".ogg", ".wav", ".f
 SKIP_DIRS = {".git", "node_modules", "@eaDir", ".thumbnails", ".photoflow", "__pycache__"}
 
 DEFAULT_SETTINGS: dict = {
-    "analysis_mode": "thorough",
+    "analysis_mode": "past",
     "det_thresh": 0.5,
     "match_threshold": 0.42,
     "match_margin": 0.06,

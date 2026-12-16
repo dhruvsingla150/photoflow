@@ -118,6 +118,7 @@ def get_albums(library_id: int) -> dict:
         people_cards.append(
             {
                 "id": person["id"], "name": person["name"], "color": person["color"],
+                "priority": int(person.get("priority") or 0),
                 "count": count,
                 "cover_face_ids": cover_info["cover_face_ids"],
                 "cover_ref_ids": cover_info["cover_ref_ids"],
@@ -129,7 +130,7 @@ def get_albums(library_id: int) -> dict:
                 ),
             }
         )
-    people_cards.sort(key=lambda p: (-p["count"], p["name"].lower()))
+    people_cards.sort(key=lambda p: (-int(p.get("priority") or 0), -p["count"], p["name"].lower()))
 
     pair_rows = db.q(
         """SELECT pa.person_id AS a, pb.person_id AS b, COUNT(*) AS n
@@ -137,10 +138,17 @@ def get_albums(library_id: int) -> dict:
            JOIN photo_people pb ON pb.photo_id=pa.photo_id AND pb.person_id > pa.person_id
            JOIN photos ph ON ph.id=pa.photo_id AND ph.is_missing=0 AND ph.library_id=?
            GROUP BY pa.person_id, pb.person_id
-           ORDER BY n DESC LIMIT 24""",
+           ORDER BY n DESC LIMIT 48""",
         (library_id,),
     )
     pair_rows = [r for r in pair_rows if r["a"] in person_map and r["b"] in person_map]
+    pair_rows.sort(
+        key=lambda r: (
+            -max(int(person_map[r["a"]].get("priority") or 0), int(person_map[r["b"]].get("priority") or 0)),
+            -(int(person_map[r["a"]].get("priority") or 0) + int(person_map[r["b"]].get("priority") or 0)),
+            -int(r["n"]),
+        )
+    )
     pairs = []
     for row in pair_rows[:12]:
         a, b = person_map[row["a"]], person_map[row["b"]]

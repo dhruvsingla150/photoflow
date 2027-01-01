@@ -233,15 +233,16 @@ def run_faces(
         and hasattr(engine, "finish_deferred_crop_metrics")
     )
     batch_size = (24 if cuda_active else 16) if can_batch else 1
-    prefetch_workers = 8 if cuda_active else 4
+    prefetch_workers = 4
     prefetch_buf = 48 if cuda_active else 24
+    crop_workers = 2
     prep_fn = (
         (lambda im: prepare_scrfd_input(im, (PAST_FACE_DET_SIZE, PAST_FACE_DET_SIZE)))
         if has_async_gpu
         else None
     )
     crop_pool = ThreadPoolExecutor(
-        max_workers=4 if cuda_active else 2,
+        max_workers=crop_workers,
         thread_name_prefix="photoflow-crop",
     )
     crop_futures = []

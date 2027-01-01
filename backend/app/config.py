@@ -165,3 +165,74 @@ def _setup_cuda_library_path() -> None:
 
 
 _setup_cuda_library_path()
+
+
+def _setup_tensorrt_library_path() -> bool:
+    """Preload TensorRT runtime libraries when installed so ORT's TensorRT EP can use them.
+
+    Accepts an explicit directory via PHOTOFLOW_TENSORRT_LIBS, or discovers tensorrt_libs
+    installed in site-packages (e.g. from the tensorrt-cu13-libs wheel).
+    """
+    import ctypes
+
+    if os.environ.get("PHOTOFLOW_TRT", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return False
+
+    candidate_dirs: list[Path] = []
+    override = os.environ.get("PHOTOFLOW_TENSORRT_LIBS", "").strip()
+    if override:
+        p = Path(override)
+        candidate_dirs.extend([p, p / "tensorrt_libs"])
+    try:
+        for sp in site.getsitepackages():
+            candidate_dirs.append(Path(sp) / "tensorrt_libs")
+    except Exception:
+        pass
+    py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    for prefix in (sys.prefix, sys.base_prefix):
+        candidate_dirs.append(Path(prefix) / "lib" / py_ver / "site-packages" / "tensorrt_libs")
+        candidate_dirs.append(Path(prefix) / "lib64" / py_ver / "site-packages" / "tensorrt_libs")
+
+    lib_dir: Path | None = None
+    for d in candidate_dirs:
+        if d.is_dir() and any(d.glob("libnvinfer.so.10*")):
+            lib_dir = d
+            break
+    if lib_dir is None:
+        return False
+
+    current = os.environ.get("LD_LIBRARY_PATH", "")
+    parts = [p for p in current.split(":") if p]
+    if str(lib_dir) not in parts:
+        os.environ["LD_LIBRARY_PATH"] = f"{lib_dir}:{current}" if current else str(lib_dir)
+
+    loaded_ok = False
+    for pattern in ("libnvinfer.so.10*", "libnvinfer_plugin.so.10*", "libnvonnxparser.so.10*"):
+        for so_path in sorted(lib_dir.glob(pattern)):
+            if not so_path.is_file():
+                continue
+            try:
+                ctypes.CDLL(str(so_path), mode=ctypes.RTLD_GLOBAL)
+                loaded_ok = True
+            except OSError:
+                pass
+    return loaded_ok
+
+
+TENSORRT_AVAILABLE = _setup_tensorrt_library_path()
+
+
+def _setup_opencv_threads() -> None:
+    try:
+        import cv2
+    except Exception:
+        return
+    try:
+        threads = int(os.environ.get("PHOTOFLOW_CV_THREADS", "1"))
+    except ValueError:
+        threads = 1
+    if threads > 0:
+        cv2.setNumThreads(threads)
+
+
+_setup_opencv_threads()

@@ -64,3 +64,35 @@ Even when the SQLite write lock is free, a cache miss in `photo_thumb` calls `sh
    - For lazy `128px` requests, avoid computing `phash` (`cv2.dct`), `sharpness`, `512px` thumbnails, or full-file `sha256` inline if not needed yet—or move metadata/DB persistence to a background/deferred writer so the JPEG response isn't blocked by SQLite write locks.
 3. **Batch queries in `get_albums` (`backend/app/services/albums.py`):**
    Replace per-person and per-category `db.scalar`/`db.q` loops with grouped SQL queries.
+
+---
+
+## Past Mode GPU Acceleration (TensorRT)
+
+TensorRT FP16 execution is enabled automatically when `tensorrt-cu13-libs` (`libnvinfer.so.10`) is installed in the backend environment (`pip install --no-deps tensorrt-cu13-libs==10.16.1.11`). It uses ONNX Runtime's `TensorrtExecutionProvider` for:
+
+- `glintr100` ArcFace with a dynamic batch profile (1–32, FP16)
+- SCRFD 640×640 fixed batch 4 for primary detection (FP16)
+- SCRFD 320×320 fixed batch 8 for close-up rescue (FP16)
+
+Measured on GTX 1650 Ti 4 GB (`sm75`), i5-10300H, 1000-image WhatsApp mix with 1501 faces:
+
+| Configuration | 1k mix | 262-image eval | Eval F1 | Faces |
+| --- | ---: | ---: | ---: | ---: |
+| CUDA baseline (pre-TRT) | 32.38 img/s | 26.65 img/s | 0.767 | 557 |
+| TensorRT FP16 (before CPU tuning) | 38.80 img/s | 38.78 img/s | 0.767 | 557 |
+| TensorRT FP16 + OpenCV 1 thread + 4 prefetch / 2 crop workers | **56.7 img/s** | **37.7–43 img/s** | **0.767** | **557 / 1501** |
+
+Accuracy is unchanged on the 262-image evaluation set (identical TP/FP/FN and average F1), and evaluation and 1k-mix face counts match the CUDA baseline exactly.
+
+### Tuning and environment variables
+
+- `PHOTOFLOW_TRT=0` disables TensorRT and uses the CUDA fallback.
+- `PHOTOFLOW_TENSORRT_LIBS=/path/to/tensorrt_libs` overrides library discovery.
+- `PHOTOFLOW_TRT_CACHE_DIR=/path/to/cache` overrides the engine cache (default `data/cache/models/trt`).
+- `PHOTOFLOW_CV_THREADS=1` (default) stops OpenCV's per-call thread pool from oversubscribing the CPU alongside prefetch/crop workers.
+
+### Notes and limitations
+
+- First run with TensorRT builds engines (about 11 minutes total for the three engines on this GPU); subsequent runs load the cached engines in ~3 seconds. Engine files are GPU-architecture and TensorRT-version specific (~245 MB total on `sm75`).
+- The realistic ceiling on this GTX 1650 Ti is roughly 60–70 img/s with these models: SCRFD 640 TRT (~157 img/s) and ArcFace (~240 faces/s at ~1.5–2.1 faces/img) plus context/filtering overhead. Reaching 200 img/s would require materially lighter models or lower detection/recognition resolution, which reduces accuracy.

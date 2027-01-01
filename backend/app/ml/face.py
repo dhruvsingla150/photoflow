@@ -21,6 +21,7 @@ from ..config import (
     FACE_MODEL_NAME,
     FAST_FACE_DET_SIZE,
     PAST_FACE_DET_SIZE,
+    TENSORRT_AVAILABLE,
 )
 
 log = logging.getLogger("photoflow.face")
@@ -220,6 +221,148 @@ def _ort_session_options(threads: int | None = None) -> Any:
     return opts
 
 
+def _trt_cache_dir() -> Path:
+    override = os.environ.get("PHOTOFLOW_TRT_CACHE_DIR", "").strip()
+    base = Path(override) if override else (CACHE_DIR / "models" / "trt")
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def _trt_provider_options(
+    prefix: str,
+    *,
+    profile_input: str | None = None,
+    min_shape: str | None = None,
+    opt_shape: str | None = None,
+    max_shape: str | None = None,
+    workspace_mb: int = 1200,
+    fp16: bool = True,
+) -> dict:
+    cache_dir = _trt_cache_dir()
+    opts: dict = {
+        "trt_fp16_enable": bool(fp16),
+        "trt_engine_cache_enable": True,
+        "trt_engine_cache_path": str(cache_dir),
+        "trt_timing_cache_enable": True,
+        "trt_timing_cache_path": str(cache_dir),
+        "trt_engine_cache_prefix": prefix,
+        "trt_max_workspace_size": int(workspace_mb) * 1024 * 1024,
+        "trt_builder_optimization_level": 3,
+        "trt_min_subgraph_size": 1,
+    }
+    if profile_input and min_shape and opt_shape and max_shape:
+        opts["trt_profile_min_shapes"] = f"{profile_input}:{min_shape}"
+        opts["trt_profile_opt_shapes"] = f"{profile_input}:{opt_shape}"
+        opts["trt_profile_max_shapes"] = f"{profile_input}:{max_shape}"
+    return opts
+
+
+def _create_trt_session(model_path: Path, provider_options: dict) -> Any | None:
+    import onnxruntime as ort
+
+    opts = ort.SessionOptions()
+    opts.log_severity_level = 3
+    try:
+        sess = ort.InferenceSession(
+            str(model_path),
+            opts,
+            providers=[("TensorrtExecutionProvider", provider_options), "CPUExecutionProvider"],
+        )
+    except Exception as exc:
+        log.warning("TensorRT session setup failed for %s: %s", model_path.name, exc)
+        return None
+    if "TensorrtExecutionProvider" not in sess.get_providers():
+        log.warning("TensorRT EP not active for %s (providers=%s)", model_path.name, sess.get_providers())
+        return None
+    return sess
+
+
+def _ensure_dynamic_rec_onnx(src_onnx: Path) -> Path | None:
+    """Cache a copy of the recognition ONNX with dynamic batch dims for TensorRT profiles."""
+    if not src_onnx.is_file():
+        return None
+    dest = CACHE_DIR / "models" / f"{src_onnx.stem}_trt_dyn.onnx"
+    if dest.is_file() and dest.stat().st_mtime >= src_onnx.stat().st_mtime:
+        return dest
+    try:
+        import onnx
+
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        model = onnx.load(str(src_onnx))
+        in_dims = model.graph.input[0].type.tensor_type.shape.dim
+        in_dims[0].ClearField("dim_value")
+        in_dims[0].ClearField("dim_param")
+        in_dims[0].dim_param = "batch"
+        for out in model.graph.output:
+            dims = out.type.tensor_type.shape.dim
+            if len(dims) >= 1:
+                dims[0].ClearField("dim_value")
+                dims[0].ClearField("dim_param")
+                dims[0].dim_param = "batch"
+        tmp = dest.with_suffix(".onnx.tmp")
+        onnx.save(model, str(tmp))
+        tmp.replace(dest)
+        log.info("Prepared dynamic-batch recognition model for TensorRT at %s", dest)
+        return dest
+    except Exception as exc:
+        log.warning("Could not prepare TensorRT recognition model (%s); using CUDA recognition", exc)
+        return None
+
+
+def _ensure_fixed_scrfd_onnx(src_onnx: Path, batch: int, size: int) -> Path | None:
+    """Cache a fixed batch/size SCRFD ONNX copy so TensorRT can fuse the full graph."""
+    if not src_onnx.is_file():
+        return None
+    dest = CACHE_DIR / "models" / f"{src_onnx.stem}_trt_b{batch}_{size}.onnx"
+    if dest.is_file() and dest.stat().st_mtime >= src_onnx.stat().st_mtime:
+        return dest
+    try:
+        import onnx
+
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        model = onnx.load(str(src_onnx))
+        in_dims = model.graph.input[0].type.tensor_type.shape.dim
+        for dim, value in zip(in_dims, (int(batch), 3, int(size), int(size))):
+            dim.ClearField("dim_param")
+            dim.ClearField("dim_value")
+            dim.dim_value = value
+
+        old_anchors = sorted(
+            {
+                int(out.type.tensor_type.shape.dim[1].dim_value)
+                for out in model.graph.output
+                if len(out.type.tensor_type.shape.dim) >= 2
+                and int(out.type.tensor_type.shape.dim[1].dim_value) > 0
+            },
+            reverse=True,
+        )
+        anchor_remap: dict[int, int] = {}
+        if len(old_anchors) == 3:
+            for old_count, stride in zip(old_anchors, (8, 16, 32)):
+                per_640 = (640 // stride) ** 2
+                num_anchors = max(1, old_count // per_640)
+                anchor_remap[old_count] = (int(size) // stride) ** 2 * num_anchors
+        for out in model.graph.output:
+            dims = out.type.tensor_type.shape.dim
+            dims[0].ClearField("dim_param")
+            dims[0].ClearField("dim_value")
+            dims[0].dim_value = int(batch)
+            if len(dims) >= 2 and anchor_remap:
+                old_count = int(dims[1].dim_value)
+                if old_count in anchor_remap:
+                    dims[1].ClearField("dim_param")
+                    dims[1].ClearField("dim_value")
+                    dims[1].dim_value = anchor_remap[old_count]
+        tmp = dest.with_suffix(".onnx.tmp")
+        onnx.save(model, str(tmp))
+        tmp.replace(dest)
+        log.info("Prepared fixed-shape SCRFD model for TensorRT at %s", dest)
+        return dest
+    except Exception as exc:
+        log.warning("Could not prepare TensorRT SCRFD model (%s); using CUDA detection", exc)
+        return None
+
+
 def prepare_scrfd_input(
     img: np.ndarray,
     input_size: tuple[int, int],
@@ -342,6 +485,17 @@ class FaceEngine:
         self.batched_det_input_name = None
         self.batched_det_output_names = None
         self.scrfd_batch_size = 4
+        self.trt_active = False
+        self.trt_det_session = None
+        self.trt_det_input_name = None
+        self.trt_det_output_names = None
+        self.trt_det_batch = 0
+        self.trt_det_size = 0
+        self.trt_closeup_session = None
+        self.trt_closeup_input_name = None
+        self.trt_closeup_output_names = None
+        self.trt_closeup_batch = 0
+        self.trt_closeup_size = 0
 
         if not self.cuda_active:
             # Tune CPU sessions for maximum throughput (more threads on ResNet100, physical cores on SCRFD).
@@ -365,6 +519,7 @@ class FaceEngine:
         else:
             # On GPU, replace single-frame SCRFD with batched SCRFD to save VRAM and enable N>1 batching.
             det_onnx = getattr(self.det_model, "model_file", None)
+            batched_path = None
             if det_onnx:
                 batched_path = _ensure_batched_scrfd(Path(det_onnx))
                 if batched_path:
@@ -385,21 +540,142 @@ class FaceEngine:
                                 gc.collect()
                     except Exception as exc:
                         log.warning("Batched SCRFD GPU init failed: %s", exc)
+            if TENSORRT_AVAILABLE and self.batched_det_session is not None:
+                try:
+                    self._init_tensorrt_sessions(
+                        getattr(self.rec_model, "model_file", None),
+                        batched_path,
+                        providers_cfg,
+                    )
+                except Exception as exc:
+                    log.warning("TensorRT acceleration initialization failed (%s); using CUDA", exc)
 
-        providers = self.rec_model.session.get_providers()
-        self.cuda_active = "CUDAExecutionProvider" in providers
+        rec_session = getattr(self.rec_model, "session", None)
+        providers = rec_session.get_providers() if rec_session is not None else []
+        self.cuda_active = any(
+            p in ("CUDAExecutionProvider", "TensorrtExecutionProvider") for p in providers
+        )
         log.info(
-            "Face engine ready in %.2fs (provider=%s, batched_det=%s, providers=%s, thresh=%.2f)",
+            "Face engine ready in %.2fs (provider=%s, batched_det=%s, tensorrt=%s, providers=%s, thresh=%.2f)",
             time.monotonic() - t0,
             self.provider,
             bool(self.batched_det_session),
+            bool(self.trt_det_session and self.trt_active),
             providers,
             self.det_thresh,
         )
 
+    def _init_tensorrt_sessions(self, rec_onnx: str | None, batched_det_path: Path | None, providers_cfg: list) -> None:
+        """Replace CUDA sessions with FP16 TensorRT engines (dynamic-batch ArcFace, fixed-batch SCRFD)."""
+        import gc
+        import onnxruntime as ort
+
+        rec_path = Path(rec_onnx) if rec_onnx else None
+        if rec_path is not None and rec_path.is_file():
+            dyn_path = _ensure_dynamic_rec_onnx(rec_path)
+            if dyn_path is not None:
+                input_name = getattr(self.rec_model, "input_name", None) or "input.1"
+                provider_opts = _trt_provider_options(
+                    "g100_fp16_dyn",
+                    profile_input=input_name,
+                    min_shape="1x3x112x112",
+                    opt_shape="32x3x112x112",
+                    max_shape="32x3x112x112",
+                    workspace_mb=1200,
+                )
+                old_session = getattr(self.rec_model, "session", None)
+                self.rec_model.session = None
+                old_session = None
+                gc.collect()
+                trt_rec = _create_trt_session(dyn_path, provider_opts)
+                if trt_rec is not None:
+                    try:
+                        self.rec_model.session = trt_rec
+                        self.rec_model.input_name = trt_rec.get_inputs()[0].name
+                        self.rec_model.output_names = [o.name for o in trt_rec.get_outputs()]
+                        warm = self.rec_model.get_feat([np.zeros((112, 112, 3), dtype=np.uint8)])
+                        if warm is None or np.asarray(warm).size == 0:
+                            raise RuntimeError("empty warmup embedding")
+                        self.trt_active = True
+                        log.info("TensorRT recognition active (FP16, dynamic batch 1-32)")
+                    except Exception as exc:
+                        log.warning("TensorRT recognition warmup failed (%s); reverting to CUDA", exc)
+                        trt_rec = None
+                        self.rec_model.session = None
+                        self.trt_active = False
+                if not self.trt_active:
+                    try:
+                        restored = ort.InferenceSession(
+                            str(rec_path),
+                            _ort_session_options(),
+                            providers=providers_cfg,
+                        )
+                        self.rec_model.session = restored
+                        self.rec_model.input_name = restored.get_inputs()[0].name
+                        self.rec_model.output_names = [o.name for o in restored.get_outputs()]
+                    except Exception as exc:
+                        log.error("Failed to restore CUDA recognition session: %s", exc)
+
+        if batched_det_path is not None and self.batched_det_session is not None:
+            batch = int(getattr(self, "scrfd_batch_size", 4))
+            size = int(PAST_FACE_DET_SIZE)
+            fixed_path = _ensure_fixed_scrfd_onnx(Path(batched_det_path), batch, size)
+            if fixed_path is not None:
+                provider_opts = _trt_provider_options(
+                    f"scrfd_b{batch}_{size}_fp16",
+                    workspace_mb=1200,
+                )
+                trt_det = _create_trt_session(fixed_path, provider_opts)
+                if trt_det is not None:
+                    try:
+                        in_name = trt_det.get_inputs()[0].name
+                        out_names = [o.name for o in trt_det.get_outputs()]
+                        trt_det.run(out_names, {in_name: np.zeros((batch, 3, size, size), dtype=np.float32)})
+                        self.trt_det_session = trt_det
+                        self.trt_det_input_name = in_name
+                        self.trt_det_output_names = out_names
+                        self.trt_det_batch = batch
+                        self.trt_det_size = size
+                        self.trt_active = True
+                        log.info("TensorRT SCRFD active (FP16, batch=%d, size=%d)", batch, size)
+                    except Exception as exc:
+                        log.warning("TensorRT SCRFD warmup failed (%s); using CUDA detection", exc)
+
+            closeup_batch = 8
+            closeup_size = 320
+            closeup_path = _ensure_fixed_scrfd_onnx(Path(batched_det_path), closeup_batch, closeup_size)
+            if closeup_path is not None:
+                provider_opts = _trt_provider_options(
+                    f"scrfd_b{closeup_batch}_{closeup_size}_fp16",
+                    workspace_mb=800,
+                )
+                trt_closeup = _create_trt_session(closeup_path, provider_opts)
+                if trt_closeup is not None:
+                    try:
+                        in_name = trt_closeup.get_inputs()[0].name
+                        out_names = [o.name for o in trt_closeup.get_outputs()]
+                        trt_closeup.run(
+                            out_names,
+                            {in_name: np.zeros((closeup_batch, 3, closeup_size, closeup_size), dtype=np.float32)},
+                        )
+                        self.trt_closeup_session = trt_closeup
+                        self.trt_closeup_input_name = in_name
+                        self.trt_closeup_output_names = out_names
+                        self.trt_closeup_batch = closeup_batch
+                        self.trt_closeup_size = closeup_size
+                        self.trt_active = True
+                        log.info(
+                            "TensorRT close-up SCRFD active (FP16, batch=%d, size=%d)",
+                            closeup_batch,
+                            closeup_size,
+                        )
+                    except Exception as exc:
+                        log.warning("TensorRT close-up SCRFD warmup failed (%s); using CUDA detection", exc)
+
     @property
     def provider(self) -> str:
-        providers = self.rec_model.session.get_providers()
+        sess = getattr(self.rec_model, "session", None)
+        providers = sess.get_providers() if sess is not None else []
         return providers[0] if providers else "unknown"
 
     def _detect(
@@ -502,6 +778,17 @@ class FaceEngine:
                 )
             raise
 
+        return self._decode_scrfd_outputs(net_outs, imgs, ih, iw, det_scales, thresh)
+
+    def _decode_scrfd_outputs(
+        self,
+        net_outs: list[np.ndarray],
+        imgs: list[np.ndarray],
+        ih: int,
+        iw: int,
+        det_scales: list[float],
+        thresh: float,
+    ) -> list[list[Detection]]:
         fmc = self.det_model.fmc
         strides = self.det_model._feat_stride_fpn
         num_anchors = self.det_model._num_anchors
@@ -554,6 +841,40 @@ class FaceEngine:
             results.append(self._build_detections(img, det_arr, kpss_arr, thresh))
         return results
 
+    def _detect_scrfd_batch_trt(
+        self,
+        imgs: list[np.ndarray],
+        input_size: tuple[int, int],
+        thresh: float,
+        prepped: list[tuple[np.ndarray, int, int, float]] | None = None,
+        *,
+        session=None,
+        input_name: str | None = None,
+        output_names: list[str] | None = None,
+        batch: int = 0,
+    ) -> list[list[Detection]]:
+        iw, ih = int(input_size[0]), int(input_size[1])
+        sess = session if session is not None else self.trt_det_session
+        in_name = input_name if input_name is not None else self.trt_det_input_name
+        out_names = output_names if output_names is not None else self.trt_det_output_names
+        need = int(batch if batch > 0 else self.trt_det_batch)
+        out: list[list[Detection]] = []
+        for offset in range(0, len(imgs), need):
+            sub_imgs = imgs[offset:offset + need]
+            sub_prepped = prepped[offset:offset + need] if prepped is not None else None
+            det_scales: list[float] = []
+            batch_tensor = np.full((need, 3, ih, iw), -127.5 / 128.0, dtype=np.float32)
+            for b_idx, img in enumerate(sub_imgs):
+                if sub_prepped is not None and sub_prepped[b_idx] is not None:
+                    blob, new_w, new_h, det_scale = sub_prepped[b_idx]
+                else:
+                    blob, new_w, new_h, det_scale = prepare_scrfd_input(img, input_size)
+                det_scales.append(det_scale)
+                batch_tensor[b_idx, :, :new_h, :new_w] = blob
+            net_outs = sess.run(out_names, {in_name: batch_tensor})
+            out.extend(self._decode_scrfd_outputs(net_outs, sub_imgs, ih, iw, det_scales, thresh))
+        return out
+
     def _detect_scrfd_batch(
         self,
         imgs: list[np.ndarray],
@@ -561,9 +882,42 @@ class FaceEngine:
         thresh: float,
         prepped: list[tuple[np.ndarray, int, int, float]] | None = None,
     ) -> list[list[Detection]]:
-        """Run SCRFD over imgs in VRAM-safe GPU chunks when batched_det_session is available."""
+        """Run SCRFD over imgs (TensorRT when available, else CUDA chunks)."""
         if not imgs:
             return []
+        trt_size = int(getattr(self, "trt_det_size", 0))
+        if (
+            getattr(self, "trt_det_session", None) is not None
+            and trt_size > 0
+            and int(input_size[0]) == trt_size
+            and int(input_size[1]) == trt_size
+        ):
+            try:
+                return self._detect_scrfd_batch_trt(imgs, input_size, thresh, prepped=prepped)
+            except Exception as exc:
+                log.warning("TensorRT SCRFD batch failed (%s); falling back to CUDA detection", exc)
+                self.trt_det_session = None
+        closeup_size = int(getattr(self, "trt_closeup_size", 0))
+        if (
+            getattr(self, "trt_closeup_session", None) is not None
+            and closeup_size > 0
+            and int(input_size[0]) == closeup_size
+            and int(input_size[1]) == closeup_size
+        ):
+            try:
+                return self._detect_scrfd_batch_trt(
+                    imgs,
+                    input_size,
+                    thresh,
+                    prepped=prepped,
+                    session=self.trt_closeup_session,
+                    input_name=self.trt_closeup_input_name,
+                    output_names=self.trt_closeup_output_names,
+                    batch=self.trt_closeup_batch,
+                )
+            except Exception as exc:
+                log.warning("TensorRT close-up SCRFD failed (%s); falling back to CUDA detection", exc)
+                self.trt_closeup_session = None
         if getattr(self, "batched_det_session", None) is None or distance2bbox is None:
             return [self._detect(img, input_size=input_size, thresh=thresh) for img in imgs]
 

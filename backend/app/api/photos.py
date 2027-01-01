@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
@@ -10,7 +11,13 @@ from fastapi.responses import FileResponse
 from .. import db
 from ..config import CACHE_DIR, FACE_DIR
 from ..schemas import FaceConfirm, FaceReject, FacesConfirm, PhotoPatch
-from ..services.images import ensure_preview, generate_cache_images, sha256_file
+from ..services.images import (
+    ensure_preview,
+    generate_cache_images,
+    generate_thumb_fast,
+    sha256_file,
+    thumb_by_id_path,
+)
 from ..services.matching import rebuild_photo_people
 from ..services.people_service import (
     assign_faces_to_person,
@@ -23,6 +30,20 @@ from .helpers import cache_file, face_item, get_library, get_photo, photo_detail
 
 router = APIRouter(prefix="/api", tags=["photos"])
 log = logging.getLogger("photoflow.api.photos")
+_thumb_locks_guard = threading.Lock()
+_thumb_locks: dict[tuple[int, int | str], threading.Lock] = {}
+
+
+def _media_lock(photo_id: int, kind: int | str) -> threading.Lock:
+    key = (photo_id, kind)
+    with _thumb_locks_guard:
+        lock = _thumb_locks.get(key)
+        if lock is None:
+            if len(_thumb_locks) > 4096:
+                _thumb_locks.clear()
+            lock = threading.Lock()
+            _thumb_locks[key] = lock
+        return lock
 
 SORTS = {
     "taken_desc": "p.taken_at DESC, p.id DESC",
@@ -46,7 +67,11 @@ def _build_filters(library_id: int, params: dict) -> tuple[str, list]:
         elif album == "other_people":
             clauses.append("p.recognized_count=0 AND (p.face_count>0 OR p.body_count>0)")
         elif album == "no_people":
-            clauses.append("p.recognized_count=0 AND p.face_count=0 AND p.body_count=0")
+            clauses.append(
+                "p.faces_analyzed=1 AND "
+                "(p.bodies_analyzed=1 OR COALESCE(json_extract((SELECT settings_json FROM libraries WHERE id=p.library_id), '$.analysis_mode'), 'past')='past') "
+                "AND p.recognized_count=0 AND p.face_count=0 AND p.body_count=0"
+            )
         elif album == "review":
             clauses.append(
                 "EXISTS (SELECT 1 FROM faces f WHERE f.photo_id=p.id AND f.match_status='review')"
@@ -243,7 +268,7 @@ def patch_photo(photo_id: int, payload: PhotoPatch):
             (photo_id, payload.reject_person_id),
         )
         if faces_to_reject:
-            reject_faces(photo["library_id"], [r["id"] for r in faces_to_reject])
+            reject_faces(photo["library_id"], [r["id"] for r in faces_to_reject], rematch=True)
     return photo_detail(photo_id)
 
 
@@ -259,7 +284,13 @@ def confirm_face(photo_id: int, face_id: int, payload: FaceConfirm):
         person_id = person["id"]
     if not person_id:
         raise HTTPException(400, "Choose a person or provide a new name")
-    assign_faces_to_person([face_id], person_id, add_refs=True, library_id=photo["library_id"])
+    assign_faces_to_person(
+        [face_id],
+        person_id,
+        add_refs=True,
+        library_id=photo["library_id"],
+        all_libraries=False,
+    )
     return {"ok": True, "person_id": person_id}
 
 
@@ -378,23 +409,52 @@ def photo_thumb(photo_id: int, size: int):
     size = 128 if size <= 128 else 512
     key = "thumb_128" if size == 128 else "thumb_512"
     path = cache_file(photo.get(key))
+    if path is None and size == 128 and not photo.get("sha256"):
+        fast_path = thumb_by_id_path(photo_id, 128)
+        if fast_path.is_file():
+            path = fast_path
     if path is None:
         source = Path(photo["path"])
         if not source.exists():
             log.warning("Thumb requested for missing source photo #%d (%s)", photo_id, source)
             raise HTTPException(404, "Thumbnail unavailable")
-        try:
-            sha = photo["sha256"] or sha256_file(source)
-            cache = generate_cache_images(source, sha)
-            db.ex(
-                "UPDATE photos SET sha256=?, thumb_512=?, thumb_128=?, sharpness=?, brightness=?, phash=? WHERE id=?",
-                (sha, cache["thumb_512"], cache["thumb_128"], cache["sharpness"], cache["brightness"], cache["phash"], photo_id),
-            )
-            log.debug("Generated lazy %dpx thumb for photo #%d", size, photo_id)
-            path = cache_file(cache["thumb_512" if size == 512 else "thumb_128"])
-        except Exception as exc:
-            log.warning("Failed generating lazy %dpx thumb for photo #%d (%s): %s", size, photo_id, source, exc)
-            raise HTTPException(404, "Thumbnail unavailable")
+        with _media_lock(photo_id, size):
+            fresh = get_photo(photo_id)
+            path = cache_file(fresh.get(key))
+            if path is None and size == 128 and not fresh.get("sha256"):
+                fast_path = thumb_by_id_path(photo_id, 128)
+                if fast_path.is_file():
+                    path = fast_path
+            if path is None:
+                if size == 128 and not fresh.get("sha256"):
+                    try:
+                        dest = thumb_by_id_path(photo_id, 128)
+                        generate_thumb_fast(source, dest, size=128, quality=72)
+                        rel = str(dest.relative_to(CACHE_DIR))
+                        try:
+                            db.ex("UPDATE photos SET thumb_128=? WHERE id=?", (rel, photo_id))
+                        except Exception as db_exc:
+                            log.debug("Deferred thumb_128 DB update for photo #%d: %s", photo_id, db_exc)
+                        path = dest
+                    except Exception as exc:
+                        log.warning("Failed generating fast 128px thumb for photo #%d (%s): %s", photo_id, source, exc)
+                        raise HTTPException(404, "Thumbnail unavailable")
+                else:
+                    try:
+                        sha = fresh["sha256"] or sha256_file(source)
+                        cache = generate_cache_images(source, sha)
+                        path = cache_file(cache["thumb_512" if size == 512 else "thumb_128"])
+                        try:
+                            db.ex(
+                                "UPDATE photos SET sha256=?, thumb_512=?, thumb_128=?, sharpness=?, brightness=?, phash=? WHERE id=?",
+                                (sha, cache["thumb_512"], cache["thumb_128"], cache["sharpness"], cache["brightness"], cache["phash"], photo_id),
+                            )
+                        except Exception as db_exc:
+                            log.debug("Deferred thumb cache DB update for photo #%d: %s", photo_id, db_exc)
+                        log.debug("Generated lazy %dpx thumb for photo #%d", size, photo_id)
+                    except Exception as exc:
+                        log.warning("Failed generating lazy %dpx thumb for photo #%d (%s): %s", size, photo_id, source, exc)
+                        raise HTTPException(404, "Thumbnail unavailable")
     if path is None:
         raise HTTPException(404, "Thumbnail unavailable")
     return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=31536000, immutable"})
@@ -409,20 +469,24 @@ def photo_preview(photo_id: int):
         if not source.exists():
             log.warning("Preview requested for missing source photo #%d (%s)", photo_id, source)
             raise HTTPException(404, "File missing")
-        sha = photo["sha256"] or sha256_file(source)
-        try:
-            preview = ensure_preview(source, sha)
-            log.debug("Generated lazy preview for photo #%d", photo_id)
-        except Exception as exc:
-            log.warning("Could not generate preview for photo #%d (%s): %s", photo_id, source, exc)
-            raise HTTPException(500, f"Could not generate preview: {exc}")
-        try:
-            db.ex(
-                "UPDATE photos SET sha256=?, preview=? WHERE id=?",
-                (sha, str(preview.relative_to(CACHE_DIR)), photo_id),
-            )
-        except Exception as exc:
-            log.debug("Failed saving preview cache path for photo #%d: %s", photo_id, exc)
+        with _media_lock(photo_id, "preview"):
+            fresh = get_photo(photo_id)
+            preview = cache_file(fresh.get("preview"))
+            if preview is None:
+                sha = fresh["sha256"] or sha256_file(source)
+                try:
+                    preview = ensure_preview(source, sha)
+                    log.debug("Generated lazy preview for photo #%d", photo_id)
+                except Exception as exc:
+                    log.warning("Could not generate preview for photo #%d (%s): %s", photo_id, source, exc)
+                    raise HTTPException(500, f"Could not generate preview: {exc}")
+                try:
+                    db.ex(
+                        "UPDATE photos SET sha256=?, preview=? WHERE id=?",
+                        (sha, str(preview.relative_to(CACHE_DIR)), photo_id),
+                    )
+                except Exception as exc:
+                    log.debug("Failed saving preview cache path for photo #%d: %s", photo_id, exc)
     return FileResponse(preview, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=31536000, immutable"})
 
 

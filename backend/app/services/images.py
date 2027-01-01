@@ -153,26 +153,52 @@ def load_image_rgb(path: Path, max_side: int | None = None) -> Image.Image:
     return img
 
 
-def load_face_bgr(path: Path, max_side: int | None = None) -> tuple[np.ndarray, float]:
+def load_face_bgr(
+    path: Path,
+    max_side: int | None = None,
+    known_size: tuple[int | None, int | None] | None = None,
+) -> tuple[np.ndarray, float]:
     """Decode an image directly to BGR with EXIF orientation, optionally capping max_side."""
     import cv2
 
     arr = None
-    if path.suffix.lower() not in {".gif", ".webp", ".heic", ".heif", ".avif"}:
-        arr = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    ext = path.suffix.lower()
+    if ext not in {".gif", ".webp", ".heic", ".heif", ".avif"}:
+        flag = cv2.IMREAD_COLOR
+        if max_side and ext in {".jpg", ".jpeg", ".jpe", ".jfif"} and known_size:
+            kw, kh = known_size
+            if kw and kh:
+                long_known = max(int(kw), int(kh))
+                if long_known >= max_side * 4:
+                    flag = cv2.IMREAD_REDUCED_COLOR_4
+                elif long_known >= max(1600, int(max_side * 1.25)):
+                    flag = cv2.IMREAD_REDUCED_COLOR_2
+        arr = cv2.imread(str(path), flag)
+        if arr is None and flag != cv2.IMREAD_COLOR:
+            arr = cv2.imread(str(path), cv2.IMREAD_COLOR)
     if arr is None:
-        img_rgb = load_image_rgb(path)
+        img_rgb = load_image_rgb(path, max_side=max_side)
         arr = cv2.cvtColor(np.asarray(img_rgb), cv2.COLOR_RGB2BGR)
         img_rgb.close()
+        h, w = arr.shape[:2]
+        if known_size and known_size[0] and known_size[1]:
+            orig_long = max(int(known_size[0]), int(known_size[1]))
+            return arr, float(max(w, h)) / float(orig_long) if orig_long else 1.0
+        return arr, 1.0
+
     h, w = arr.shape[:2]
-    scale = 1.0
+    orig_long = max(int(known_size[0]), int(known_size[1])) if (known_size and known_size[0] and known_size[1]) else max(w, h)
     if max_side and max(w, h) > max_side:
-        scale = float(max_side) / float(max(w, h))
+        s = float(max_side) / float(max(w, h))
         arr = cv2.resize(
             arr,
-            (max(1, int(w * scale)), max(1, int(h * scale))),
-            interpolation=cv2.INTER_AREA,
+            (max(1, int(round(w * s))), max(1, int(round(h * s)))),
+            interpolation=cv2.INTER_LINEAR,
         )
+        h, w = arr.shape[:2]
+    scale = float(max(w, h)) / float(orig_long) if orig_long > 0 else 1.0
+    if scale > 1.0:
+        scale = 1.0
     return arr, scale
 
 
@@ -200,6 +226,21 @@ def save_jpeg(
 
 def thumb_path(sha: str, size: int) -> Path:
     return THUMB_DIR / str(size) / sha[:2] / f"{sha}.jpg"
+
+
+def thumb_by_id_path(photo_id: int, size: int) -> Path:
+    return THUMB_DIR / str(size) / "by_id" / str(photo_id // 1000) / f"{photo_id}.jpg"
+
+
+def generate_thumb_fast(path: Path, dest: Path, size: int = 128, quality: int = 72) -> Path:
+    """Fast thumbnail path for Past mode without computing sha256, 512px, sharpness, or pHash."""
+    img = load_pil(path, draft_side=size * 2)
+    icc = img.info.get("icc_profile")
+    rgb = _to_srgb(img) if icc else (img.convert("RGB") if img.mode != "RGB" else img)
+    rgb.thumbnail((size, size), Image.BILINEAR)
+    save_jpeg(rgb, dest, quality=quality)
+    img.close()
+    return dest
 
 
 def preview_path(sha: str) -> Path:

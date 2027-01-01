@@ -507,6 +507,12 @@ export interface SystemInfo {
   platform: string
   python: string
   gpu: { name: string; memory_total_mb: number; memory_used_mb: number } | null
+  face_engine?: {
+    loaded: boolean
+    provider: string | null
+    cuda_active: boolean | null
+    batched_det: boolean
+  }
   models: {
     face: { name: string; ready: boolean }
     clip: { name: string; ready: boolean }

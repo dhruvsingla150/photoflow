@@ -110,21 +110,23 @@ def move_duplicates(library_id: int, payload: DuplicateMoveRequest):
     return {"job": job}
 
 
-def _queue_duplicates_job(library_id: int) -> tuple[dict, bool]:
+def _queue_duplicates_job(library_id: int, mode: str = "duplicates") -> tuple[dict, bool]:
+    if mode not in ("duplicates", "exact_duplicates"):
+        raise HTTPException(400, f"Unsupported duplicate scan mode: {mode}")
     active = jobs.active_job(library_id)
     if active:
         active_meta = db.loads(active.get("meta_json"), {}) or {}
-        if active["kind"] == "analyze" and active_meta.get("mode") == "duplicates":
+        if active["kind"] == "analyze" and active_meta.get("mode") in ("duplicates", "exact_duplicates"):
             return active, True
         raise HTTPException(409, f"A job is already running: {active['kind']}")
-    job = jobs.create_job(library_id, "analyze", {"mode": "duplicates"})
+    job = jobs.create_job(library_id, "analyze", {"mode": mode})
     return job, False
 
 
 @router.post("/libraries/{library_id}/duplicates/scan")
-def scan_library_duplicates(library_id: int):
+def scan_library_duplicates(library_id: int, mode: str = "duplicates"):
     get_library(library_id)
-    job, already_running = _queue_duplicates_job(library_id)
+    job, already_running = _queue_duplicates_job(library_id, mode=mode)
     return {"job": job, "already_running": already_running}
 
 

@@ -113,10 +113,27 @@ export function AppShell() {
           </nav>
 
           <div className="topbar__right">
-            {system?.gpu ? (
-              <div className="gpu-chip" title={`${system.gpu.name} · Local & private`}>
+            {library.settings.analysis_mode === 'past' ? (
+              <span className="badge badge--blue" title="Past mode: fast face-only pipeline (no SigLIP or YOLO)">
+                Past mode
+              </span>
+            ) : null}
+            {system?.face_engine?.cuda_active === false ? (
+              <div
+                className="gpu-chip"
+                style={{ borderColor: 'color-mix(in srgb, var(--amber) 45%, var(--line))', color: 'var(--amber)' }}
+                title={`Face engine running on ${system.face_engine.provider ?? 'CPU'}${system.gpu ? ` (${system.gpu.name} CUDA unavailable)` : ''}`}
+              >
+                <span className="pulse-dot" style={{ background: 'var(--amber)' }} />
+                <span>CPU mode</span>
+              </div>
+            ) : system?.gpu ? (
+              <div
+                className="gpu-chip"
+                title={`${system.gpu.name}${system.face_engine?.cuda_active ? ` · ${system.face_engine.provider} active` : ' · Local & private'}`}
+              >
                 <span className="pulse-dot" />
-                <span>GPU ready</span>
+                <span>{system.face_engine?.cuda_active ? 'GPU · CUDA' : 'GPU ready'}</span>
               </div>
             ) : null}
 

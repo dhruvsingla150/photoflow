@@ -10,6 +10,7 @@ from fastapi import APIRouter
 from .. import db
 from ..config import CACHE_DIR, DATA_DIR, DB_PATH, MODELS_DIR
 from ..logging_setup import get_log_status, read_log_tail
+from ..ml.face import get_face_engine_status
 
 router = APIRouter(prefix="/api", tags=["system"])
 VERSION = "1.0.0"
@@ -39,11 +40,13 @@ def system_info():
     disk = shutil.disk_usage(str(DATA_DIR))
     antelope = (MODELS_DIR / "antelopev2" / "scrfd_10g_bnkps.onnx").exists()
     log_info = get_log_status()
+    face_status = get_face_engine_status()
     return {
         "version": VERSION,
         "platform": platform.platform(),
         "python": platform.python_version(),
         "gpu": gpu,
+        "face_engine": face_status,
         "models": {
             "face": {"name": "antelopev2", "ready": antelope},
             "clip": {"name": "SigLIP SO400M-384", "ready": True},

@@ -346,7 +346,7 @@ export function Constellation({
     if (mode === 'people' && people.length) {
       return people.slice(0, 8).map((person) => {
         const urls = person.cover_face_ids?.length
-          ? person.cover_face_ids.slice(0, CELLS_PER_FOLDER).map((fid) => `/api/media/face/${fid}/thumb`)
+          ? person.cover_face_ids.slice(0, CELLS_PER_FOLDER).map((fid) => `/api/media/face/${fid}`)
           : (person.cover_ref_ids ?? []).slice(0, CELLS_PER_FOLDER).map((rid) => `/api/media/ref/${rid}`)
         return {
           key: `person-${person.id}`,
@@ -1227,7 +1227,7 @@ export function Constellation({
               <Users size={13} /> People
             </button>
           ) : null}
-          {categories.length ? (
+          {categories.some((cat) => cat.count > 0) ? (
             <button type="button" className={cx('orbit-pill', mode === 'moments' && 'is-active')} onClick={() => setMode('moments')}>
               <Sparkles size={13} /> Moments
             </button>

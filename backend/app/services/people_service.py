@@ -197,30 +197,46 @@ def get_person(person_id: int, library_id: int | None = None) -> dict:
 def list_people(library_id: int) -> list[dict]:
     people = db.q("SELECT * FROM people ORDER BY id")
     folder_map = person_folder_mappings(library_id)
+    lib_counts = {
+        int(r["person_id"]): int(r["n"])
+        for r in db.q(
+            """SELECT pp.person_id, COUNT(*) AS n FROM photo_people pp
+               JOIN photos p ON p.id=pp.photo_id
+               WHERE p.library_id=? AND p.is_missing=0
+               GROUP BY pp.person_id""",
+            (library_id,),
+        )
+    }
+    total_counts = {
+        int(r["person_id"]): int(r["n"])
+        for r in db.q(
+            """SELECT pp.person_id, COUNT(*) AS n FROM photo_people pp
+               JOIN photos p ON p.id=pp.photo_id
+               WHERE p.is_missing=0
+               GROUP BY pp.person_id"""
+        )
+    }
+    ref_counts = {
+        int(r["person_id"]): int(r["n"])
+        for r in db.q("SELECT person_id, COUNT(*) AS n FROM person_refs GROUP BY person_id")
+    }
+    review_counts = {
+        int(r["person_id"]): int(r["n"])
+        for r in db.q(
+            """SELECT f.person_id, COUNT(*) AS n FROM faces f
+               JOIN photos p ON p.id=f.photo_id
+               WHERE p.library_id=? AND p.is_missing=0 AND f.match_status='review' AND f.person_id IS NOT NULL
+               GROUP BY f.person_id""",
+            (library_id,),
+        )
+    }
     for person in people:
-        pid = person["id"]
-        person["photo_count"] = db.scalar(
-            """SELECT COUNT(*) FROM photo_people pp JOIN photos p ON p.id=pp.photo_id
-               WHERE pp.person_id=? AND p.library_id=? AND p.is_missing=0""",
-            (pid, library_id),
-            default=0,
-        )
-        person["total_photo_count"] = db.scalar(
-            """SELECT COUNT(*) FROM photo_people pp JOIN photos p ON p.id=pp.photo_id
-               WHERE pp.person_id=? AND p.is_missing=0""",
-            (pid,),
-            default=0,
-        )
-        person["ref_count"] = db.scalar(
-            "SELECT COUNT(*) FROM person_refs WHERE person_id=?", (pid,), default=0
-        )
+        pid = int(person["id"])
+        person["photo_count"] = lib_counts.get(pid, 0)
+        person["total_photo_count"] = total_counts.get(pid, 0)
+        person["ref_count"] = ref_counts.get(pid, 0)
         person.update(person_cover_data(person, library_id=library_id))
-        person["review_face_count"] = db.scalar(
-            """SELECT COUNT(*) FROM faces f JOIN photos p ON p.id=f.photo_id
-               WHERE f.person_id=? AND p.library_id=? AND p.is_missing=0 AND f.match_status='review'""",
-            (pid, library_id),
-            default=0,
-        )
+        person["review_face_count"] = review_counts.get(pid, 0)
         person["mapped_folders"] = folder_map.get(pid, [])
     people.sort(
         key=lambda p: (
@@ -320,6 +336,8 @@ def update_person(person_id: int, fields: dict, library_id: int | None = None) -
         )
         if library_id is not None:
             ensure_person_node(library_id, person_id, updates["name"])
+    if "threshold" in updates or "is_ignored" in updates:
+        schedule_rematch(library_id, all_libraries=True)
     log.info("Updated person #%d (fields=%s, library=%s)", person_id, list(updates.keys()), library_id)
     return get_person(person_id, library_id=library_id)
 
@@ -617,9 +635,11 @@ def assign_clusters(library_id: int, cluster_ids: list[int], person_id: int | No
         f"DELETE FROM face_rejections WHERE person_id=? AND face_id IN ({placeholders_faces})",
         [person_id] + face_ids,
     )
+    # Never overwrite faces already manually confirmed as a different person
     db.ex(
-        f"UPDATE faces SET person_id=?, match_status='confirmed', is_confirmed=1, match_score=1.0 WHERE id IN ({placeholders_faces})",
-        [person_id] + face_ids,
+        f"""UPDATE faces SET person_id=?, match_status='confirmed', is_confirmed=1, match_score=1.0
+            WHERE id IN ({placeholders_faces}) AND (match_status != 'confirmed' OR person_id IS NULL OR person_id=?)""",
+        [person_id] + face_ids + [person_id],
     )
     if add_refs:
         quality_sorted = sorted(face_rows, key=lambda r: r["quality"] or 0, reverse=True)

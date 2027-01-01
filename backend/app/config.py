@@ -24,9 +24,9 @@ FRONTEND_DIST = BASE_DIR / "frontend" / "dist"
 FACE_MODEL_NAME = "antelopev2"
 FACE_DET_SIZE = 1024
 FACE_DET_THRESH = 0.5
-PAST_FACE_DET_SIZE = 800
-PAST_FACE_MAX_SIDE = 1600
-FAST_FACE_DET_SIZE = 800
+PAST_FACE_DET_SIZE = 640
+PAST_FACE_MAX_SIDE = 1280
+FAST_FACE_DET_SIZE = 640
 FAST_FACE_MAX_SIDE = 1600
 
 CLIP_MODEL_NAME = os.environ.get("PHOTOFLOW_CLIP_MODEL", "google/siglip-so400m-patch14-384")
@@ -89,27 +89,37 @@ GENERIC_CLIP_PROMPTS = [
 
 
 def _setup_cuda_library_path() -> None:
-    """onnxruntime-gpu 1.32 with CUDA 13 needs the nvidia wheels discoverable."""
-    candidates: list[str] = []
-    roots = set()
-    try:
-        roots.update(site.getsitepackages())
-    except Exception:
-        pass
-    for sp in list(roots):
-        roots.add(str(Path(sp) / "nvidia"))
-    try:
-        import torch  # noqa: F401
+    """Ensure CUDA 13 / cuDNN 9 wheel shared libraries are discoverable and preloaded for ORT."""
+    import ctypes
 
-        roots.add(str(Path(torch.__file__).resolve().parent.parent / "nvidia"))
+    candidates: list[str] = []
+    roots: list[Path] = []
+    seen_roots: set[str] = set()
+
+    def _add_root(p: Path) -> None:
+        s = str(p)
+        if s not in seen_roots and p.is_dir():
+            seen_roots.add(s)
+            roots.append(p)
+
+    try:
+        for sp in site.getsitepackages():
+            _add_root(Path(sp) / "nvidia")
     except Exception:
         pass
-    for root in roots:
-        base = Path(root)
-        for sub in ("cu13/lib", "cudnn/lib", "cublas/lib", "cuda_runtime/lib", "cufft/lib", "curand/lib", "nvjitlink/lib"):
+    # Virtualenvs with --system-site-packages store nvidia wheels in base_prefix site-packages.
+    py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    for prefix in (sys.prefix, sys.base_prefix):
+        _add_root(Path(prefix) / "lib" / py_ver / "site-packages" / "nvidia")
+        _add_root(Path(prefix) / "lib64" / py_ver / "site-packages" / "nvidia")
+
+    subdirs = ("nvjitlink/lib", "cuda_runtime/lib", "cublas/lib", "cu13/lib", "cufft/lib", "curand/lib", "cudnn/lib")
+    for base in roots:
+        for sub in subdirs:
             p = base / sub
             if p.is_dir():
                 candidates.append(str(p))
+
     if candidates:
         current = os.environ.get("LD_LIBRARY_PATH", "")
         parts = [p for p in current.split(":") if p]
@@ -117,6 +127,41 @@ def _setup_cuda_library_path() -> None:
             if p not in parts:
                 parts.insert(0, p)
         os.environ["LD_LIBRARY_PATH"] = ":".join(parts)
+
+        # glibc caches LD_LIBRARY_PATH at process start, so preload CUDA/cuDNN libs via RTLD_GLOBAL.
+        preload_patterns = (
+            "nvjitlink/lib/libnvJitLink.so*",
+            "cu13/lib/libnvJitLink.so*",
+            "cuda_runtime/lib/libcudart.so*",
+            "cu13/lib/libcudart.so*",
+            "cublas/lib/libcublasLt.so*",
+            "cu13/lib/libcublasLt.so*",
+            "cublas/lib/libcublas.so*",
+            "cu13/lib/libcublas.so*",
+            "cufft/lib/libcufft.so*",
+            "cu13/lib/libcufft.so*",
+            "curand/lib/libcurand.so*",
+            "cu13/lib/libcurand.so*",
+            "cudnn/lib/libcudnn.so*",
+            "cudnn/lib/libcudnn_ops.so*",
+            "cudnn/lib/libcudnn_cnn.so*",
+            "cudnn/lib/libcudnn_graph.so*",
+            "cudnn/lib/libcudnn_engines_runtime_compiled.so*",
+            "cudnn/lib/libcudnn_engines_precompiled.so*",
+            "cudnn/lib/libcudnn_heuristic.so*",
+            "cudnn/lib/libcudnn_adv.so*",
+        )
+        loaded: set[str] = set()
+        for base in roots:
+            for pat in preload_patterns:
+                for so_path in sorted(base.glob(pat)):
+                    if so_path.name in loaded or not so_path.is_file():
+                        continue
+                    try:
+                        ctypes.CDLL(str(so_path), mode=ctypes.RTLD_GLOBAL)
+                        loaded.add(so_path.name)
+                    except OSError:
+                        pass
 
 
 _setup_cuda_library_path()

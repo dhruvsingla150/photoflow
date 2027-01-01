@@ -53,6 +53,7 @@ export function CleanupPage() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const toast = useToast()
+  const isPastMode = (library.settings?.analysis_mode ?? 'past') === 'past'
   const [kind, setKind] = useState<Kind>('all')
   const [status, setStatus] = useState<Status>('open')
   const [selected, setSelected] = useState<Set<number>>(new Set())
@@ -125,10 +126,19 @@ export function CleanupPage() {
   })
 
   const scanCurrent = useMutation({
-    mutationFn: () => api.post(`/api/libraries/${libraryId}/duplicates/scan`),
-    onSuccess: () => {
+    mutationFn: (mode?: 'exact_duplicates' | 'duplicates') => {
+      const chosen = mode ?? (isPastMode ? 'exact_duplicates' : 'duplicates')
+      return api.post(`/api/libraries/${libraryId}/duplicates/scan${qs({ mode: chosen })}`)
+    },
+    onSuccess: (_data, mode) => {
+      const chosen = mode ?? (isPastMode ? 'exact_duplicates' : 'duplicates')
       queryClient.invalidateQueries({ queryKey: ['active-job', libraryId] })
-      toast.info('Duplicate scan started', 'Scanning files and grouping exact, near & burst copies.')
+      toast.info(
+        chosen === 'exact_duplicates' ? 'Exact duplicate scan started' : 'Duplicate scan started',
+        chosen === 'exact_duplicates'
+          ? 'Checking file sizes and SHA-256 hashes for identical copies.'
+          : 'Scanning files and grouping exact, near & burst copies.',
+      )
     },
     onError: (error) => toast.error('Could not start duplicate scan', (error as Error).message),
   })
@@ -187,12 +197,22 @@ export function CleanupPage() {
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
             <button
               className="btn btn--soft"
-              onClick={() => scanCurrent.mutate()}
+              onClick={() => scanCurrent.mutate(isPastMode ? 'exact_duplicates' : 'duplicates')}
               disabled={scanCurrent.isPending || Boolean(job)}
             >
               {scanCurrent.isPending ? <Spinner size={15} /> : <RefreshCw size={15} />}
-              Compute duplicates
+              {isPastMode ? 'Find exact duplicates' : 'Compute duplicates'}
             </button>
+            {isPastMode ? (
+              <button
+                className="btn btn--ghost"
+                onClick={() => scanCurrent.mutate('duplicates')}
+                disabled={scanCurrent.isPending || Boolean(job)}
+                title="Run perceptual pHash matching too (slower)"
+              >
+                <Sparkles size={15} /> Near + burst scan
+              </button>
+            ) : null}
             <button
               className="btn btn--ghost"
               onClick={() => setScanFolderOpen(true)}
@@ -354,12 +374,21 @@ export function CleanupPage() {
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, justifyContent: 'center' }}>
                 <button
                   className="btn btn--primary"
-                  onClick={() => scanCurrent.mutate()}
+                  onClick={() => scanCurrent.mutate(isPastMode ? 'exact_duplicates' : 'duplicates')}
                   disabled={scanCurrent.isPending || Boolean(job)}
                 >
                   {scanCurrent.isPending ? <Spinner size={15} /> : <RefreshCw size={15} />}
-                  Compute duplicates
+                  {isPastMode ? 'Find exact duplicates' : 'Compute duplicates'}
                 </button>
+                {isPastMode ? (
+                  <button
+                    className="btn btn--soft"
+                    onClick={() => scanCurrent.mutate('duplicates')}
+                    disabled={scanCurrent.isPending || Boolean(job)}
+                  >
+                    <Sparkles size={15} /> Near + burst scan
+                  </button>
+                ) : null}
                 <button
                   className="btn btn--soft"
                   onClick={() => setScanFolderOpen(true)}

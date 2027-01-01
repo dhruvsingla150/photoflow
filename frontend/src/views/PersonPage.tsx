@@ -193,6 +193,21 @@ export function PersonPage() {
     onError: (error) => toast.error('Could not update folder mapping', (error as Error).message),
   })
 
+  const createAndMapFolder = useMutation({
+    mutationFn: (folderName: string) =>
+      api.post<{ node: { id: number } }>(`/api/libraries/${libraryId}/taxonomy/nodes`, {
+        name: folderName,
+        parent_id: null,
+        rule: { type: 'person_exact', person_ids: [personId] },
+        enabled: true,
+      }),
+    onSuccess: () => {
+      invalidate()
+      toast.success(`Created folder “${person?.name}”`, 'Solo photos will sort here when you organize.')
+    },
+    onError: (error) => toast.error('Could not create folder', (error as Error).message),
+  })
+
   const upload = async (files: FileList | null, asAvatar = false) => {
     if (!files?.length) return
     setUploading(true)
@@ -758,6 +773,18 @@ export function PersonPage() {
                 ))}
               </select>
             </Field>
+            {!soloMapping ? (
+              <button
+                type="button"
+                className="btn btn--soft btn--small btn--wide"
+                style={{ marginTop: 8 }}
+                disabled={createAndMapFolder.isPending}
+                onClick={() => createAndMapFolder.mutate(person.name)}
+              >
+                {createAndMapFolder.isPending ? <Spinner size={13} /> : <Folder size={13} />}
+                Create &amp; map “{person.name}” folder
+              </button>
+            ) : null}
             {comboMappings.length ? (
               <p className="side-card__copy" style={{ marginTop: 8 }}>
                 Also part of: {comboMappings.map((m) => m.name).join(', ')}

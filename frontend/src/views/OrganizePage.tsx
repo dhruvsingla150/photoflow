@@ -193,7 +193,7 @@ function describeRule(rule: Rule, peopleMap: Map<number, Person>, categoriesMap:
     if (group.op === 'not') return `Not (${group.children.map((child) => describeRule(child, peopleMap, categoriesMap)).join(')')})`
     const parts = group.children
       .map((child) => describeRule(child, peopleMap, categoriesMap))
-      .filter((text) => text !== 'Skip failed files')
+      .filter((text) => text !== 'Skip failed files' && text !== 'Analyzed photos')
     return parts.join(group.op === 'or' ? ' or ' : ' · ') || 'Custom rule'
   }
   const cond = rule as RuleCondition
@@ -220,6 +220,7 @@ function describeRule(rule: Rule, peopleMap: Map<number, Person>, categoriesMap:
     case 'date_range': return `Dates ${cond.start ?? '…'} → ${cond.end ?? '…'}`
     case 'filename_contains': return `Filename has “${cond.text ?? ''}”`
     case 'analysis_error': return cond.value === false ? 'Skip failed files' : 'Analysis errors'
+    case 'analyzed': return cond.value === false ? 'Not yet analyzed' : 'Analyzed photos'
     case 'unknown_faces': return cond.value ? 'Has unnamed faces' : 'No unnamed faces'
     default: return 'Custom rule'
   }
@@ -1011,6 +1012,7 @@ export function OrganizePage() {
         onClose={() => setImportOpen(false)}
         libraryId={libraryId}
         people={people}
+        existingLeaves={leaves}
         onImported={() => {
           setImportOpen(false)
           invalidate()
@@ -1205,17 +1207,43 @@ const presetOptions: { value: ImportPreset; label: string }[] = [
   { value: 'all', label: 'Everything else (catch-all)' },
 ]
 
+function ruleToImportPreset(rule: Rule): { preset: ImportPreset; personIds: number[] } {
+  if (!rule || !Object.keys(rule).length) return { preset: 'unmapped', personIds: [] }
+  if ('type' in rule) {
+    const cond = rule as RuleCondition
+    if (cond.type === 'person_exact') return { preset: 'person_solo', personIds: cond.person_ids ?? [] }
+    if (cond.type === 'person_all') return { preset: 'person_all', personIds: cond.person_ids ?? [] }
+    if (cond.type === 'person_any') return { preset: 'person_any', personIds: cond.person_ids ?? [] }
+    if (cond.type === 'all') return { preset: 'all', personIds: [] }
+  }
+  if ('op' in rule && rule.op === 'or') {
+    const children = (rule as { children?: RuleCondition[] }).children ?? []
+    if (children.some((c) => c.type === 'face_count' || c.type === 'body_count')) {
+      return { preset: 'any_people', personIds: [] }
+    }
+  }
+  if ('op' in rule && rule.op === 'and') {
+    const children = (rule as { children?: RuleCondition[] }).children ?? []
+    if (children.some((c) => c.type === 'face_count' && c.max === 0)) {
+      return { preset: 'no_people', personIds: [] }
+    }
+  }
+  return { preset: 'unmapped', personIds: [] }
+}
+
 function ImportFoldersModal({
   open,
   onClose,
   libraryId,
   people,
+  existingLeaves,
   onImported,
 }: {
   open: boolean
   onClose: () => void
   libraryId: number
   people: Person[]
+  existingLeaves: TaxonomyNode[]
   onImported: () => void
 }) {
   const toast = useToast()
@@ -1254,6 +1282,7 @@ function ImportFoldersModal({
     }
     const folders = data.folders
     const inSubdirOrExternal = data.scanned_dir !== data.root_path
+    const leafById = new Map(existingLeaves.map((leaf) => [leaf.id, leaf]))
     setRows(
       folders.map((folder) => {
         const internal = Boolean(folder.is_internal)
@@ -1261,6 +1290,8 @@ function ImportFoldersModal({
         const defaultSelect = inSubdirOrExternal
           ? !internal && (folder.already_mapped || childDirs === 0)
           : !internal && (folder.already_mapped || (childDirs === 0 && folder.image_count > 0))
+        const existingNode = folder.existing_node_id ? leafById.get(folder.existing_node_id) : undefined
+        const preserved = existingNode ? ruleToImportPreset(existingNode.rule) : { preset: 'unmapped' as ImportPreset, personIds: [] }
         return {
           name: folder.name,
           path: folder.path,
@@ -1268,8 +1299,8 @@ function ImportFoldersModal({
           childDirCount: childDirs,
           isInternal: internal,
           selected: defaultSelect,
-          preset: 'unmapped',
-          personIds: [],
+          preset: preserved.preset,
+          personIds: preserved.personIds,
         }
       }),
     )

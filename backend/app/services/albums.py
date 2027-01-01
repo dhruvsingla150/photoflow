@@ -6,6 +6,7 @@ import math
 from .. import db
 from . import taxonomy
 from .people_service import person_cover_data
+from .scanner import library_settings
 
 FOLDER_PALETTE = [
     "#2563EB",
@@ -61,10 +62,15 @@ def get_stats(library_id: int) -> dict:
            AND (face_count>0 OR body_count>0)""",
         (library_id,), default=0,
     )
+    lib_settings = library_settings(library_id)
+    is_past = lib_settings.get("analysis_mode") == "past"
+    no_people_clause = (
+        "faces_analyzed=1 AND recognized_count=0 AND face_count=0 AND body_count=0"
+        if is_past
+        else "faces_analyzed=1 AND bodies_analyzed=1 AND recognized_count=0 AND face_count=0 AND body_count=0"
+    )
     no_people = db.scalar(
-        """SELECT COUNT(*) FROM photos WHERE library_id=? AND is_missing=0
-           AND faces_analyzed=1 AND bodies_analyzed=1
-           AND recognized_count=0 AND face_count=0 AND body_count=0""",
+        f"SELECT COUNT(*) FROM photos WHERE library_id=? AND is_missing=0 AND {no_people_clause}",
         (library_id,), default=0,
     )
     unassigned_faces = db.scalar(
@@ -106,28 +112,42 @@ def get_stats(library_id: int) -> dict:
 def get_albums(library_id: int) -> dict:
     people = db.q("SELECT * FROM people ORDER BY id")
     person_map = {p["id"]: p for p in people}
+
+    photo_counts = {
+        int(r["person_id"]): int(r["n"])
+        for r in db.q(
+            """SELECT pp.person_id, COUNT(*) AS n FROM photo_people pp
+               JOIN photos p ON p.id=pp.photo_id
+               WHERE p.library_id=? AND p.is_missing=0
+               GROUP BY pp.person_id""",
+            (library_id,),
+        )
+    }
+    review_counts = {
+        int(r["person_id"]): int(r["n"])
+        for r in db.q(
+            """SELECT f.person_id, COUNT(*) AS n FROM faces f
+               JOIN photos p ON p.id=f.photo_id
+               WHERE p.library_id=? AND p.is_missing=0 AND f.match_status='review' AND f.person_id IS NOT NULL
+               GROUP BY f.person_id""",
+            (library_id,),
+        )
+    }
+
     people_cards = []
     for person in people:
-        count = db.scalar(
-            """SELECT COUNT(*) FROM photo_people pp JOIN photos p ON p.id=pp.photo_id
-               WHERE pp.person_id=? AND p.library_id=? AND p.is_missing=0""",
-            (person["id"], library_id),
-            default=0,
-        )
+        pid = int(person["id"])
         cover_info = person_cover_data(person, library_id=library_id)
         people_cards.append(
             {
-                "id": person["id"], "name": person["name"], "color": person["color"],
+                "id": pid, "name": person["name"], "color": person["color"],
                 "priority": int(person.get("priority") or 0),
-                "count": count,
+                "count": photo_counts.get(pid, 0),
                 "cover_face_ids": cover_info["cover_face_ids"],
                 "cover_ref_ids": cover_info["cover_ref_ids"],
                 "avatar_url": cover_info["avatar_url"],
-                "threshold": person["threshold"], "review_count": db.scalar(
-                    """SELECT COUNT(*) FROM faces f JOIN photos p ON p.id=f.photo_id
-                       WHERE f.person_id=? AND p.library_id=? AND p.is_missing=0 AND f.match_status='review'""",
-                    (person["id"], library_id), default=0,
-                ),
+                "threshold": person["threshold"],
+                "review_count": review_counts.get(pid, 0),
             }
         )
     people_cards.sort(key=lambda p: (-int(p.get("priority") or 0), -p["count"], p["name"].lower()))
@@ -168,20 +188,35 @@ def get_albums(library_id: int) -> dict:
             }
         )
 
+    cat_rows = db.q("SELECT * FROM categories WHERE library_id=? AND enabled=1 ORDER BY id", (library_id,))
+    cat_counts = {
+        int(r["category_id"]): int(r["n"])
+        for r in db.q(
+            """SELECT pt.category_id, COUNT(*) AS n FROM photo_tags pt
+               JOIN categories c ON c.id=pt.category_id
+               WHERE c.library_id=? AND c.enabled=1
+               GROUP BY pt.category_id""",
+            (library_id,),
+        )
+    }
     categories = []
-    for cat in db.q("SELECT * FROM categories WHERE library_id=? AND enabled=1 ORDER BY id", (library_id,)):
-        count = db.scalar("SELECT COUNT(*) FROM photo_tags WHERE category_id=?", (cat["id"],), default=0)
-        covers = [
-            r["photo_id"] for r in db.q(
-                """SELECT pt.photo_id FROM photo_tags pt JOIN photos p ON p.id=pt.photo_id
-                   WHERE pt.category_id=? AND p.is_missing=0 ORDER BY pt.score DESC LIMIT 12""",
-                (cat["id"],),
-            )
-        ]
+    for cat in cat_rows:
+        cnt = cat_counts.get(int(cat["id"]), 0)
+        covers = (
+            [
+                r["photo_id"] for r in db.q(
+                    """SELECT pt.photo_id FROM photo_tags pt JOIN photos p ON p.id=pt.photo_id
+                       WHERE pt.category_id=? AND p.is_missing=0 ORDER BY pt.score DESC LIMIT 12""",
+                    (cat["id"],),
+                )
+            ]
+            if cnt > 0
+            else []
+        )
         categories.append(
             {
                 "id": cat["id"], "name": cat["name"], "slug": cat["slug"], "icon": cat["icon"],
-                "color": cat["color"], "count": count, "cover_photo_ids": covers,
+                "color": cat["color"], "count": cnt, "cover_photo_ids": covers,
                 "threshold": cat["threshold"], "is_default": bool(cat["is_default"]),
                 "prompts": db.loads(cat["prompts_json"], []),
             }

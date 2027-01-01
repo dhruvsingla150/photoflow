@@ -130,7 +130,9 @@ export function DashboardPage() {
                 : 'Scan & understand your library',
         body: stoppedEarly
           ? 'Resume where you left off, clear and reset, or switch to a smaller folder.'
-          : 'Find people, group smart moments, and spot duplicate shots automatically.',
+          : preferredMode === 'past'
+            ? 'Fast face-only mode: detect faces, cluster unknown people, and match your contacts without waiting for SigLIP or YOLO.'
+            : 'Find people, group smart moments, and spot duplicate shots automatically.',
         cta: preferredMode === 'past'
           ? (stats.photos ? 'Resume Past mode' : 'Run Past mode')
           : (stats.photos ? 'Resume analysis' : 'Analyze library'),
@@ -143,7 +145,7 @@ export function DashboardPage() {
         icon: Users,
         title: `${plural(stats.review_faces, 'face')} ready for quick confirmation`,
         body: 'Confirming a few borderline faces makes folder sorting sharper.',
-        to: `/l/${libraryId}/people`,
+        to: `/l/${libraryId}/people?tab=review`,
         cta: 'Review faces',
       }
     }
@@ -190,7 +192,11 @@ export function DashboardPage() {
               {stats.discovered_images && stats.discovered_images > stats.photos
                 ? ` of ${formatNumber(stats.discovered_images)}`
                 : ''}{' '}
-              photos · {plural(stats.people, 'person', 'people')} · {formatNumber(stats.category_count)} moments · {formatBytes(stats.library_size_bytes)}
+              photos · {plural(stats.people, 'person', 'people')} ·{' '}
+              {preferredMode === 'past' && !categories.length
+                ? `${formatNumber(stats.faces)} faces`
+                : `${formatNumber(stats.category_count)} moments`}{' '}
+              · {formatBytes(stats.library_size_bytes)}
             </span>
           </div>
 

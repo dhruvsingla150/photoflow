@@ -419,6 +419,40 @@
 }
 
 /* Review queue */
+.review-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.review-toolbar__filters,
+.review-toolbar__actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.review-toolbar__filters select {
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  font-size: 12px;
+}
+
+.review-toolbar__kbd {
+  color: var(--muted);
+  font-size: 11px;
+}
+
 .review-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
@@ -432,6 +466,72 @@
   border-radius: var(--radius-md);
   background: var(--surface);
   overflow: hidden;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.review-face-card.is-focused {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.review-face-card.is-selected {
+  border-color: var(--green);
+  background: color-mix(in srgb, var(--green-soft) 35%, var(--surface));
+}
+
+.review-face-card__media {
+  position: relative;
+}
+
+.review-face-card__check {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  background: rgba(15, 23, 42, 0.65);
+  backdrop-filter: blur(6px);
+  cursor: pointer;
+}
+
+.review-face-card__check input {
+  margin: 0;
+  width: 14px;
+  height: 14px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.assign-face-toggle {
+  position: relative;
+  padding: 0;
+  border: 2px solid transparent;
+  border-radius: 13px;
+  background: transparent;
+  cursor: pointer;
+  transition: opacity 0.15s ease, border-color 0.15s ease;
+}
+
+.assign-face-toggle.is-excluded {
+  opacity: 0.35;
+  border-color: var(--danger);
+}
+
+.assign-face-toggle__x {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--danger-solid);
+  color: #fff;
 }
 
 .review-face-card__image {

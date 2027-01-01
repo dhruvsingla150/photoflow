@@ -116,10 +116,12 @@ export function JobProvider({ libraryId, children }: { libraryId: number; childr
         predicate: (query) => query.queryKey[0] !== 'active-job',
       })
       if (finished.status === 'done') {
-        toast.success(
-          `${kindLabel(finished.kind)} complete`,
-          finished.message && finished.message !== 'Finished' ? finished.message : undefined,
-        )
+        if (finished.kind !== 'match') {
+          toast.success(
+            `${kindLabel(finished.kind)} complete`,
+            finished.message && finished.message !== 'Finished' ? finished.message : undefined,
+          )
+        }
       } else if (finished.status === 'failed') {
         toast.error(`${kindLabel(finished.kind)} failed`, finished.error ?? 'Something went wrong.')
       }

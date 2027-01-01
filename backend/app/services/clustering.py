@@ -169,7 +169,7 @@ def run_clustering(ctx, library_id: int, start: float = 0.0, end: float = 1.0) -
     face_where = """FROM faces f JOIN photos p ON p.id=f.photo_id
                     WHERE p.library_id=? AND p.is_missing=0 AND f.quality>=0.42
                     AND f.det_score>=0.55 AND f.size_px>=28"""
-    id_rows = db.q(f"SELECT f.id {face_where} ORDER BY f.id", (library_id,))
+    id_rows = db.q(f"SELECT f.id, f.match_status {face_where} ORDER BY f.id", (library_id,))
     all_ids = [int(row["id"]) for row in id_rows]
     total = len(all_ids)
     ctx.set_total(total)
@@ -186,7 +186,25 @@ def run_clustering(ctx, library_id: int, start: float = 0.0, end: float = 1.0) -
             "unassigned_faces": total, "capped": False,
         }
 
-    sample_idx, capped = _sample_indices(total, max_faces)
+    if total <= max_faces:
+        sample_idx, capped = _sample_indices(total, max_faces)
+    else:
+        # Prioritize unassigned/review faces so large libraries don't starve unknown people
+        unk_pos = np.array([i for i, r in enumerate(id_rows) if r["match_status"] in ("unassigned", "review")], dtype=np.int64)
+        known_pos = np.array([i for i, r in enumerate(id_rows) if r["match_status"] not in ("unassigned", "review")], dtype=np.int64)
+        unk_budget = min(len(unk_pos), max(min_samples * 5, int(max_faces * 0.75)))
+        known_budget = min(len(known_pos), max_faces - unk_budget)
+        if known_budget < (max_faces - unk_budget) and len(unk_pos) > unk_budget:
+            unk_budget = min(len(unk_pos), max_faces - known_budget)
+        picked_parts = []
+        if unk_budget > 0:
+            sel, _ = _sample_indices(len(unk_pos), unk_budget)
+            picked_parts.append(unk_pos[sel])
+        if known_budget > 0:
+            sel, _ = _sample_indices(len(known_pos), known_budget)
+            picked_parts.append(known_pos[sel])
+        sample_idx = np.sort(np.concatenate(picked_parts)) if picked_parts else np.arange(0, dtype=np.int64)
+        capped = True
     sampled_face_ids = [all_ids[int(idx)] for idx in sample_idx]
     sample_id_set = set(sampled_face_ids)
     valid_sample_ids, sample_emb = _load_face_matrix(sampled_face_ids)

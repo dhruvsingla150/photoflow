@@ -10,6 +10,7 @@ import numpy as np
 
 from .. import db
 from .fileops import create_batch, record_move, safe_move, update_photo_path
+from .images import sha256_file
 from .scanner import library_settings
 
 log = logging.getLogger("photoflow.duplicates")
@@ -83,6 +84,87 @@ def _clip_vectors(photos: list[dict]) -> tuple[list[int], np.ndarray | None]:
     if not vectors:
         return [], None
     return ids_with, np.vstack(vectors)
+
+
+def compute_exact_duplicates(ctx, library_id: int, start: float = 0.0, end: float = 1.0) -> dict:
+    """Fast Past-mode duplicate check: only SHA256-hashes files sharing an exact byte size."""
+    t0 = time.monotonic()
+    ctx.set_band(start, end)
+    ctx.stage("duplicates", "Finding exact duplicate copies", start)
+    photos = db.q(
+        """SELECT id, path, filename, size, width, height, sha256, sharpness, top_face_quality, dupe_status
+           FROM photos WHERE library_id=? AND is_missing=0 AND dupe_status IS NOT 'moved'
+           ORDER BY id""",
+        (library_id,),
+    )
+    total = len(photos)
+    ctx.set_total(total)
+    db.ex(
+        "UPDATE photos SET duplicate_group_id=NULL, dupe_status=NULL WHERE library_id=? AND dupe_status IS NOT 'moved'",
+        (library_id,),
+    )
+    db.ex("DELETE FROM duplicate_groups WHERE library_id=? AND status != 'cleaned'", (library_id,))
+    if total < 2:
+        return {"groups": 0, "duplicates": 0, "saved_bytes": 0}
+
+    by_size: dict[int, list[dict]] = {}
+    for p in photos:
+        sz = int(p.get("size") or 0)
+        if sz > 0:
+            by_size.setdefault(sz, []).append(p)
+
+    candidates = [p for group in by_size.values() if len(group) > 1 for p in group]
+    ctx.set_total(max(1, len(candidates)))
+    sha_updates: list[tuple[str, int]] = []
+    groups_by_sha: dict[str, list[dict]] = {}
+    for idx, p in enumerate(candidates):
+        ctx.check_cancel()
+        sha = p.get("sha256")
+        if not sha:
+            src = Path(p["path"])
+            if src.is_file():
+                try:
+                    sha = sha256_file(src)
+                    p["sha256"] = sha
+                    sha_updates.append((sha, p["id"]))
+                except Exception:
+                    continue
+        if sha:
+            groups_by_sha.setdefault(sha, []).append(p)
+        if (idx + 1) % 25 == 0 or (idx + 1) == len(candidates):
+            ctx.progress(idx + 1, len(candidates), f"Hashing matching file sizes · {idx + 1:,}/{len(candidates):,}")
+
+    if sha_updates:
+        db.ex_many("UPDATE photos SET sha256=? WHERE id=?", sha_updates)
+
+    exact_groups = [members for members in groups_by_sha.values() if len(members) > 1]
+    saved_total = 0
+    with db.tx() as conn:
+        for members in exact_groups:
+            ranked = sorted(members, key=lambda p: (_quality_score(p), p["size"] or 0), reverse=True)
+            keep = ranked[0]
+            saved = sum(int(p["size"] or 0) for p in ranked[1:])
+            saved_total += saved
+            cur = conn.execute(
+                """INSERT INTO duplicate_groups (library_id, kind, member_count, recommended_photo_id,
+                   bytes_saved, status) VALUES (?, 'exact', ?, ?, ?, 'open')""",
+                (library_id, len(members), keep["id"], saved),
+            )
+            gid = int(cur.lastrowid or 0)
+            for member in members:
+                status = "keep" if member["id"] == keep["id"] else "candidate"
+                conn.execute(
+                    "UPDATE photos SET duplicate_group_id=?, dupe_status=? WHERE id=?",
+                    (gid, status, member["id"]),
+                )
+
+    total_dupes = sum(len(g) for g in exact_groups)
+    ctx.progress(max(1, len(candidates)), max(1, len(candidates)), f"Found {len(exact_groups):,} exact duplicate groups")
+    log.info(
+        "Exact duplicate scan complete for library #%d in %.2fs: hashed=%d/%d, groups=%d, duplicates=%d, recoverable=%.2f MB",
+        library_id, time.monotonic() - t0, len(sha_updates), len(candidates), len(exact_groups), total_dupes, saved_total / (1024 * 1024),
+    )
+    return {"groups": len(exact_groups), "duplicates": total_dupes, "saved_bytes": saved_total}
 
 
 def compute_duplicates(ctx, library_id: int, start: float = 0.0, end: float = 1.0) -> dict:

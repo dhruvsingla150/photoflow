@@ -27,6 +27,7 @@ const albumOptions = [
   { value: '', label: 'All photos' },
   { value: 'favorites', label: 'Favorites' },
   { value: 'review', label: 'Needs review' },
+  { value: 'with_faces', label: 'With faces' },
   { value: 'other_people', label: 'Other people' },
   { value: 'no_people', label: 'No people' },
 ]
@@ -189,7 +190,9 @@ export function GalleryPage() {
         ? 'Favorites'
         : album === 'review'
           ? 'Needs a look'
-          : album === 'other_people'
+          : album === 'with_faces'
+            ? 'Photos with faces'
+            : album === 'other_people'
             ? 'Other people'
             : album === 'no_people'
               ? 'No people'

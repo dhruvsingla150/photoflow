@@ -44,7 +44,8 @@ export function PhotoLightbox({
   const queryClient = useQueryClient()
   const toast = useToast()
   const [imageLoaded, setImageLoaded] = useState(false)
-  const [picks, setPicks] = useState<Record<number, number | ''>>({})
+  const [picks, setPicks] = useState<Record<number, number | '__new__' | ''>>({})
+  const [newNames, setNewNames] = useState<Record<number, string>>({})
   const [editingFaces, setEditingFaces] = useState<Record<number, boolean>>({})
   const [busyFace, setBusyFace] = useState<number | null>(null)
   const [favorite, setFavorite] = useState(item?.is_favorite ?? false)
@@ -69,6 +70,8 @@ export function PhotoLightbox({
     setImageLoaded(false)
     setFavorite(item?.is_favorite ?? false)
     setEditingFaces({})
+    setPicks({})
+    setNewNames({})
   }, [item?.id, item?.is_favorite])
 
   useEffect(() => {
@@ -76,7 +79,9 @@ export function PhotoLightbox({
     setPicks((current) => {
       const next = { ...current }
       for (const face of detail.faces) {
-        next[face.id] = face.person_id ?? ''
+        if (!(face.id in next)) {
+          next[face.id] = face.person_id ?? ''
+        }
       }
       return next
     })
@@ -118,13 +123,27 @@ export function PhotoLightbox({
   }
 
   const confirmFace = async (face: Face) => {
-    const personId = picks[face.id]
-    if (!personId) return
+    const pick = picks[face.id]
+    const newName = (newNames[face.id] ?? '').trim()
+    if (!pick || (pick === '__new__' && !newName)) return
     setBusyFace(face.id)
     try {
-      await api.post(`/api/faces/${face.id}/confirm`, { person_id: personId })
-      toast.success('Face confirmed')
+      await api.post(
+        `/api/faces/${face.id}/confirm`,
+        pick === '__new__' ? { new_name: newName } : { person_id: pick },
+      )
+      toast.success(pick === '__new__' ? `Named ${newName}` : 'Face confirmed')
       setEditingFaces((curr) => ({ ...curr, [face.id]: false }))
+      setPicks((curr) => {
+        const next = { ...curr }
+        delete next[face.id]
+        return next
+      })
+      setNewNames((curr) => {
+        const next = { ...curr }
+        delete next[face.id]
+        return next
+      })
       invalidatePhoto()
     } catch (error) {
       toast.error('Could not confirm face', (error as Error).message)
@@ -291,17 +310,45 @@ export function PhotoLightbox({
                       <>
                         <select
                           value={picks[face.id] ?? ''}
-                          onChange={(event) => setPicks((current) => ({ ...current, [face.id]: event.target.value ? Number(event.target.value) : '' }))}
+                          onChange={(event) => {
+                            const val = event.target.value
+                            setPicks((current) => ({
+                              ...current,
+                              [face.id]: val === '__new__' ? '__new__' : val ? Number(val) : '',
+                            }))
+                          }}
                           aria-label="Assign face to person"
                         >
                           <option value="">Who is this?</option>
+                          <option value="__new__">+ New person…</option>
                           {people.map((person) => (
                             <option key={person.id} value={person.id}>{person.name}</option>
                           ))}
                         </select>
+                        {picks[face.id] === '__new__' ? (
+                          <input
+                            value={newNames[face.id] ?? ''}
+                            onChange={(event) =>
+                              setNewNames((current) => ({ ...current, [face.id]: event.target.value }))
+                            }
+                            onKeyDown={(event) => {
+                              if (event.key === 'Enter') {
+                                event.preventDefault()
+                                void confirmFace(face)
+                              }
+                            }}
+                            placeholder="New name"
+                            aria-label="New person name"
+                            style={{ minWidth: 96 }}
+                          />
+                        ) : null}
                         <button
                           className="btn btn--tiny btn--soft"
-                          disabled={!picks[face.id] || busyFace === face.id}
+                          disabled={
+                            !picks[face.id] ||
+                            (picks[face.id] === '__new__' && !(newNames[face.id] ?? '').trim()) ||
+                            busyFace === face.id
+                          }
                           onClick={() => confirmFace(face)}
                         >
                           <Check size={12} /> Confirm

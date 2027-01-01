@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, Copy, Heart, ImageOff, Sparkles } from 'lucide-react'
 import { api } from '../lib/api'
@@ -21,6 +21,10 @@ export function PhotoCard({
   const queryClient = useQueryClient()
   const [favorite, setFavorite] = useState(photo.is_favorite)
   const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    setFavorite(photo.is_favorite)
+  }, [photo.is_favorite])
 
   const toggleFavorite = async (event: React.MouseEvent<HTMLButtonElement>) => {
     event.stopPropagation()

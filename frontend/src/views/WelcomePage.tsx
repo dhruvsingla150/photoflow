@@ -306,7 +306,11 @@ export function WelcomePage() {
               <input type="checkbox" checked={analyze} onChange={(event) => setAnalyze(event.target.checked)} />
               <span>
                 <strong>Start analysis right away</strong>
-                <em>Faces, moments, duplicates and suggested people. Runs in the background.</em>
+                <em>
+                  {mode === 'past'
+                    ? 'Quickly discovers photos, detects faces, clusters unknown people, and matches people (skips SigLIP & YOLO).'
+                    : 'Faces, moments, duplicates and suggested people. Runs in the background.'}
+                </em>
               </span>
             </label>
 
@@ -328,11 +332,11 @@ export function WelcomePage() {
             <span className={cx('model-chip', system?.models.face.ready && 'is-ready')}>
               <ScanFace size={13} /> Face engine {system?.models.face.ready ? 'ready' : 'checking'}
             </span>
-            <span className={cx('model-chip', system?.models.clip.ready && 'is-ready')}>
-              <Sparkles size={13} /> SigLIP {system?.models.clip.ready ? 'ready' : 'checking'}
+            <span className={cx('model-chip', mode !== 'past' && system?.models.clip.ready && 'is-ready')}>
+              <Sparkles size={13} /> SigLIP {mode === 'past' ? 'skipped in Past' : system?.models.clip.ready ? 'ready' : 'checking'}
             </span>
-            <span className={cx('model-chip', system?.models.bodies.ready && 'is-ready')}>
-              <Images size={13} /> YOLO {system?.models.bodies.ready ? 'ready' : 'checking'}
+            <span className={cx('model-chip', mode !== 'past' && system?.models.bodies.ready && 'is-ready')}>
+              <Images size={13} /> YOLO {mode === 'past' ? 'skipped in Past' : system?.models.bodies.ready ? 'ready' : 'checking'}
             </span>
           </div>
         </section>

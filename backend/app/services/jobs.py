@@ -32,6 +32,7 @@ class JobContext:
         self.job_id = job_id
         self.library_id = library_id
         self._last_update = 0.0
+        self._last_cancel_check = 0.0
         self._last_signature = None
         self._stage = None
         self._band_start = 0.0
@@ -79,7 +80,11 @@ class JobContext:
     def message(self, message: str) -> None:
         self._update(force=True, message=message)
 
-    def check_cancel(self) -> None:
+    def check_cancel(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now - self._last_cancel_check < 0.25:
+            return
+        self._last_cancel_check = now
         row = db.q1("SELECT cancel_requested FROM jobs WHERE id=?", (self.job_id,))
         if not row or row["cancel_requested"]:
             raise JobCancelled()
@@ -95,6 +100,9 @@ def create_job(library_id: int | None, kind: str, meta: dict | None = None) -> d
         for active in actives:
             active_meta = db.loads(active["meta_json"], {}) or {}
             if active["kind"] == kind:
+                if kind == "match" and active["status"] == "running":
+                    # Don't drop a fresh rematch behind an already-running match job that read stale feedback
+                    continue
                 if kind != "analyze" or active_meta.get("mode") == meta.get("mode"):
                     log.debug(
                         "Coalesced job request (kind=%s, library_id=%s) onto active job #%d",

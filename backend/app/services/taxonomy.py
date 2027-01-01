@@ -160,11 +160,12 @@ def condition_sql(cond: dict) -> tuple[str, list]:
     if kind == "analysis_error":
         return ("p.analysis_status = 'error'" if cond.get("value", True) else "p.analysis_status != 'error'"), []
     if kind == "analyzed":
-        return (
-            "p.faces_analyzed = 1 AND p.bodies_analyzed = 1"
-            if cond.get("value", True)
-            else "(p.faces_analyzed = 0 OR p.bodies_analyzed = 0)"
-        ), []
+        if cond.get("value", True):
+            return (
+                "p.faces_analyzed = 1 AND "
+                "(p.bodies_analyzed = 1 OR COALESCE(json_extract((SELECT settings_json FROM libraries WHERE id=p.library_id), '$.analysis_mode'), 'past') = 'past')"
+            ), []
+        return "(p.faces_analyzed = 0 OR p.bodies_analyzed = 0)", []
     raise ValueError(f"Unsupported condition: {kind}")
 
 
@@ -780,7 +781,14 @@ def preset_to_rule(preset: str, person_ids: list[int] | None = None) -> tuple[di
     if preset == "any_people":
         return {"op": "or", "children": [{"type": "face_count", "min": 1}, {"type": "body_count", "min": 1}]}, True
     if preset == "no_people":
-        return {"op": "and", "children": [{"type": "face_count", "min": 0, "max": 0}, {"type": "body_count", "min": 0, "max": 0}]}, True
+        return {
+            "op": "and",
+            "children": [
+                {"type": "analyzed", "value": True},
+                {"type": "face_count", "min": 0, "max": 0},
+                {"type": "body_count", "min": 0, "max": 0},
+            ],
+        }, True
     if preset == "all":
         return {"type": "all"}, True
     return {}, False

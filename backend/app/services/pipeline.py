@@ -113,16 +113,24 @@ def run_kind(ctx, kind: str, library_id: int | None, meta: dict | None = None) -
             ) or {}
             is_past = settings.get("analysis_mode") == "past"
             if is_past:
-                run_faces(ctx, library_id, 0.0, 0.78, mode_override="past")
+                ctx.set_band(0.0, 0.06)
+                scan_library(ctx, library_id, lightweight=True)
+                run_faces(ctx, library_id, 0.06, 0.78, mode_override="past")
                 run_clustering(ctx, library_id, 0.78, 0.89)
                 run_matching(ctx, library_id, 0.89, 1.0)
             else:
-                run_faces(ctx, library_id, 0.0, 0.65)
+                ctx.set_band(0.0, 0.08)
+                scan_library(ctx, library_id)
+                run_faces(ctx, library_id, 0.08, 0.65)
                 run_bodies(ctx, library_id, 0.65, 0.75)
                 run_clustering(ctx, library_id, 0.75, 0.88)
                 run_matching(ctx, library_id, 0.88, 1.0)
             _touch_analyzed(library_id)
             return {"ok": True}
+        if mode == "exact_duplicates":
+            ctx.set_band(0.0, 0.40)
+            scan_library(ctx, library_id, lightweight=True)
+            return duplicates.compute_exact_duplicates(ctx, library_id, 0.40, 1.0)
         if mode == "semantics":
             run_semantics(ctx, library_id, 0.0, 0.9)
             ctx.set_band(0.9, 1.0)

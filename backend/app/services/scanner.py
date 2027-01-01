@@ -200,7 +200,8 @@ def scan_library(ctx, library_id: int, lightweight: bool = False) -> dict:
     discovered_total = len(all_images)
 
     existing_rows = db.q(
-        """SELECT id, path, size, mtime, is_missing, analysis_status, sha256, phash, thumb_512
+        """SELECT id, path, size, mtime, is_missing, analysis_status, sha256, phash,
+                  thumb_512, thumb_128, sharpness, brightness
            FROM photos WHERE library_id=?""",
         (library_id,),
     )
@@ -289,8 +290,18 @@ def scan_library(ctx, library_id: int, lightweight: bool = False) -> dict:
                     res.get("analysis_status", "indexed"), res.get("error"),
                 ]
                 if prior:
+                    if lightweight:
+                        # Preserve existing hashes/thumbnails if the file was previously full-indexed
+                        for idx_col, col_name in enumerate(cols):
+                            if col_name in ("sha256", "thumb_512", "thumb_128", "sharpness", "brightness", "phash") and vals[idx_col] is None:
+                                vals[idx_col] = prior.get(col_name)
+                    file_changed = (
+                        abs(float(prior["mtime"]) - float(res["mtime"])) >= 0.001
+                        or int(prior["size"]) != int(res["size"])
+                    )
+                    extra_reset = ", faces_analyzed=0, bodies_analyzed=0, clip_analyzed=0" if file_changed else ""
                     conn.execute(
-                        f"UPDATE photos SET {', '.join(c + '=?' for c in cols[1:])}, is_missing=0, updated_at=datetime('now') WHERE id=?",
+                        f"UPDATE photos SET {', '.join(c + '=?' for c in cols[1:])}, is_missing=0{extra_reset}, updated_at=datetime('now') WHERE id=?",
                         vals[1:] + [prior["id"]],
                     )
                     updated_count += 1

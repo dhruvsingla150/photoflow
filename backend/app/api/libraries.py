@@ -196,7 +196,7 @@ def delete_library(library_id: int):
 def analyze_library(library_id: int, payload: AnalyzeRequest):
     get_library(library_id)
     mode = payload.mode
-    if mode not in ("full", "past", "scan", "faces", "semantics", "duplicates", "clusters", "match", "tags"):
+    if mode not in ("full", "past", "scan", "faces", "semantics", "duplicates", "exact_duplicates", "clusters", "match", "tags"):
         raise HTTPException(400, "Unknown analyze mode")
     active = jobs.active_job(library_id)
     if active and active["kind"] != "match":

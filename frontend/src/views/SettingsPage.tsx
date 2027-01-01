@@ -42,12 +42,13 @@ import {
 } from '../components/ui'
 
 const analysisModes: { value: string; label: string; blurb: string }[] = [
-  { value: 'past', label: 'Past mode (faces only)', blurb: 'Fast Thailand/WhatsApp style: quick path discovery, single-pass faces, cluster & match people. No SigLIP, YOLO, or upfront thumbs.' },
+  { value: 'past', label: 'Past mode (faces only)', blurb: 'Fast Thailand/WhatsApp style: quick path discovery, batched faces, cluster & match people. No SigLIP, YOLO, or upfront thumbs.' },
+  { value: 'exact_duplicates', label: 'Exact duplicates (Past mode)', blurb: 'Instant size-bucketed SHA-256 check for identical duplicate files without generating upfront thumbnails.' },
   { value: 'full', label: 'Full analysis', blurb: 'Scan new files, faces, people, bodies, SigLIP moments and duplicates.' },
   { value: 'scan', label: 'Scan for new photos', blurb: 'Only find new or changed files.' },
-  { value: 'faces', label: 'Faces & rematch', blurb: 'Detect faces, cluster unknowns and re-match people.' },
+  { value: 'faces', label: 'Faces & rematch', blurb: 'Scan new photos, detect faces, cluster unknowns and re-match people.' },
   { value: 'semantics', label: 'Moments', blurb: 'Re-score semantic categories with SigLIP.' },
-  { value: 'duplicates', label: 'Duplicates', blurb: 'Scan new files and build exact, near and burst duplicate groups (no faces/SigLIP).' },
+  { value: 'duplicates', label: 'Duplicates (full near + burst)', blurb: 'Scan new files, compute pHash & thumbs, and build exact, near and burst duplicate groups.' },
   { value: 'clusters', label: 'Cluster faces', blurb: 'Re-run DBSCAN on unassigned faces.' },
   { value: 'match', label: 'Rematch people', blurb: 'Apply reference photos and thresholds again.' },
   { value: 'tags', label: 'Retag moments', blurb: 'Re-assign photos to enabled categories.' },
